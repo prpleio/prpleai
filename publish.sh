@@ -70,6 +70,7 @@ touch .nojekyll
 cat > setup.sh <<SETUP
 #!/data/data/com.termux/files/usr/bin/bash
 set -e
+mkdir -p "\$PREFIX/etc/apt/trusted.gpg.d" "\$PREFIX/etc/apt/sources.list.d"
 curl -fsSL $URL/prpleai.gpg -o "\$PREFIX/etc/apt/trusted.gpg.d/prpleai.gpg"
 echo "deb $URL ./" > "\$PREFIX/etc/apt/sources.list.d/prpleai.list"
 pkg update
