@@ -12,13 +12,13 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
 SESSION_DIR = os.path.join(HOME, ".prpleai_sessions")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-RETRYABLE = {0, 429, 500, 502, 503, 504}   # 0 = network error
+RETRYABLE = {0, 408, 429, 500, 502, 503, 504}   # 0 = network error
 PROVIDERS = ("google", "groq", "openrouter")
 MAX_STEPS, MAX_OUTPUT, MAX_HISTORY = 25, 6000, 400_000
 
@@ -47,6 +47,10 @@ THEMES = {
     "sunset":   theme("1;38;5;209", "1;38;5;204", "38;5;230", "1;38;5;221", "1;31", "38;5;96", "38;5;216"),
     "matrix":   theme("1;38;5;46", "1;38;5;40", "38;5;120", "1;38;5;154", "1;31", "38;5;22", "38;5;82"),
     "contrast": theme("1;97", "1;93", "1;97", "1;96", "1;97;41", "0;97", "1;92"),
+    "nord":     theme("1;38;5;110", "1;38;5;117", "38;5;255", "1;38;5;109", "1;31", "38;5;60", "38;5;110"),
+    "rose":     theme("1;38;5;211", "1;38;5;218", "38;5;255", "1;38;5;205", "1;31", "38;5;132", "38;5;211"),
+    "forest":   theme("1;38;5;28", "1;38;5;114", "38;5;255", "1;38;5;150", "1;31", "38;5;22", "38;5;82"),
+    "cyberpunk": theme("1;38;5;201", "1;38;5;51", "38;5;255", "1;38;5;226", "1;31", "38;5;93", "38;5;213"),
 }
 
 DEFAULTS = {
@@ -395,7 +399,7 @@ class ApiError(RuntimeError):
         super().__init__(f"HTTP {code}: {msg}" if code else f"Network error: {msg}")
         self.code = code
 
-def request(url, headers, payload=None, retries=2, no_retry=()):
+def request(url, headers, payload=None, retries=3, no_retry=()):
     body = None if payload is None else json.dumps(payload).encode()
     for attempt in range(retries + 1):
         try:
@@ -408,7 +412,7 @@ def request(url, headers, payload=None, retries=2, no_retry=()):
             err = ApiError(0, e)
         if err.code not in RETRYABLE or err.code in no_retry or attempt == retries:
             raise err
-        time.sleep(1.5 * 2 ** attempt + random.random())
+        time.sleep(2 * 2 ** attempt + random.random())
 
 # ---------- providers: one shared history, converted per API ----------
 def to_gemini(history):
@@ -499,8 +503,9 @@ def ask_model(cfg, prov, history):
         calls.append({"id": t["id"], "name": t["function"]["name"], "args": args if isinstance(args, dict) else {}})
     return {"role": "assistant", "content": (msg.get("content") or "").strip(), "tool_calls": calls}
 
-def fetch_models(cfg):
-    prov, key = cfg["provider"], api_key(cfg, cfg["provider"])
+def fetch_models(cfg, prov=None):
+    prov = prov or cfg["provider"]
+    key = api_key(cfg, prov)
     if prov == "google":
         data = request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", {"x-goog-api-key": key})
         bad = ("tts", "image", "embedding", "veo", "lyria", "aqa")
@@ -511,6 +516,33 @@ def fetch_models(cfg):
         return sorted(m["id"] for m in data["data"] if not any(x in m["id"] for x in ("whisper", "guard", "tts")))
     data = request("https://openrouter.ai/api/v1/models", {})
     return ["openrouter/free"] + sorted(m["id"] for m in data["data"] if m["id"].endswith(":free"))
+
+def model_size(model):
+    """Estimate relative model size from common provider model-name conventions."""
+    name = model.lower()
+    sizes = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*b(?:$|[-_/])", name)
+    if sizes:
+        return min(float(size) for size in sizes)
+    if any(word in name for word in ("nano", "tiny", "small")):
+        return 2
+    if any(word in name for word in ("lite", "mini")):
+        return 8
+    if "flash" in name:
+        return 20
+    return None
+
+def smaller_model(cfg, prov, current, tried):
+    """Find an available model no larger than the current model."""
+    try:
+        models = fetch_models(cfg, prov)
+    except ApiError as e:
+        say(cfg, "dim", f"Could not check {prov} models for a fallback ({e}).")
+        return None
+    current_size = model_size(current)
+    ceiling = current_size if current_size is not None else float("inf")
+    candidates = [(model_size(model), model) for model in models if model != current and (prov, model) not in tried]
+    candidates = [(size, model) for size, model in candidates if size is not None and size <= ceiling]
+    return min(candidates)[1] if candidates else None
 
 # ---------- agent loop ----------
 def instructions():
@@ -544,8 +576,8 @@ def key_problem(e):
     """True when another API key could fix the error."""
     return e.code in (401, 402, 403, 429) or (e.code == 400 and "api key" in str(e).lower())
 
-def ask_with_backup(cfg, prov, history, tried):
-    """Try the next key first, then the next provider. Returns (reply, provider)."""
+def ask_with_backup(cfg, prov, history, tried, tried_models):
+    """Try another key, then a smaller model or provider. Returns (reply, provider)."""
     while True:
         tried.add((prov, key_index(cfg, prov)))
         try:
@@ -560,6 +592,16 @@ def ask_with_backup(cfg, prov, history, tried):
                 save_config(cfg)
                 say(cfg, "tool", f"{prov} key {now + 1} failed ({e.code}). Switching to key {spare + 1}.")
                 continue
+            current = cfg["models"][prov]
+            model_key = (prov, current)
+            if e.code in (400, 404, 413, 422, 429, 500, 502, 503, 504) and model_key not in tried_models:
+                tried_models.add(model_key)
+                fallback = smaller_model(cfg, prov, current, tried_models)
+                if fallback:
+                    cfg["models"][prov] = fallback
+                    save_config(cfg)
+                    say(cfg, "tool", f"{prov} model {current} failed ({e.code}). Switching to smaller model {fallback}.")
+                    continue
             used = {p for p, _ in tried}
             alt = next((p for p in PROVIDERS if p not in used and keys_for(cfg, p)), None)
             if not (cfg["fallback"] and alt and (e.code in RETRYABLE or key_problem(e))):
@@ -569,14 +611,14 @@ def ask_with_backup(cfg, prov, history, tried):
 
 def run_turn(cfg, history, text, images):
     start, prov = len(history), cfg["provider"]
-    tried = set()
+    tried, tried_models = set(), set()
     history.append({"role": "user", "content": text, "images": images})
     trim(history)
     start = len(history) - 1
     began = time.time()
     try:
         for _ in range(MAX_STEPS):
-            msg, prov = ask_with_backup(cfg, prov, history, tried)
+            msg, prov = ask_with_backup(cfg, prov, history, tried, tried_models)
             history.append(msg)
             tried.clear()
             if not msg["tool_calls"]:
