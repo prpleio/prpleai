@@ -7,7 +7,7 @@ by: @prple.io
 ## Install (Termux)
 
 ```bash
-curl -fsSL https://imonss.github.io/prpleai/setup.sh | bash
+curl -fsSL https://prpleio.github.io/prpleai/setup.sh | bash
 pkg install prpleai
 prpleai
 ```
@@ -21,7 +21,7 @@ pkg update && pkg install prpleai
 ## Install (Linux)
 
 ```bash
-pipx install git+https://github.com/imonss/prpleai.git
+pipx install git+https://github.com/prpleio/prpleai.git
 ```
 
 ## First run
