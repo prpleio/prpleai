@@ -1,0 +1,138 @@
+name: Publish release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      GNUPGHOME: ${{ runner.temp }}/gnupg
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' prpleai.py)
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_NAME" != v* || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$version" != "$tag_version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version $version." >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "Release tags must point to a commit on main." >&2
+            exit 1
+          }
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Import release signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GPG_PRIVATE_KEY" || {
+            echo "Repository secret GPG_PRIVATE_KEY is missing." >&2
+            exit 1
+          }
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s' "$GPG_PRIVATE_KEY" | base64 --decode > "$RUNNER_TEMP/prpleai-signing-key"
+          gpg --batch --import "$RUNNER_TEMP/prpleai-signing-key"
+          rm -f "$RUNNER_TEMP/prpleai-signing-key"
+          gpg --batch --list-secret-keys "Prple AI repo" >/dev/null
+
+      - name: Build signed Termux repository
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          site="$RUNNER_TEMP/site"
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/pkg/DEBIAN" "$work/pkg/data/data/com.termux/files/usr/bin" "$site"
+          cp -a docs/. "$site/"
+          rm -f "$site"/prpleai_*.deb
+
+          printf '#!/data/data/com.termux/files/usr/bin/python3\n' > "$work/pkg/data/data/com.termux/files/usr/bin/prpleai"
+          tail -n +2 prpleai.py >> "$work/pkg/data/data/com.termux/files/usr/bin/prpleai"
+          chmod 755 "$work/pkg/data/data/com.termux/files/usr/bin/prpleai"
+          cat > "$work/pkg/DEBIAN/control" <<CTRL
+          Package: prpleai
+          Version: $VERSION
+          Architecture: all
+          Maintainer: prple.io
+          Depends: python
+          Homepage: https://github.com/prpleio/prpleai
+          Description: AI agent for the terminal
+          CTRL
+
+          deb="prpleai_${VERSION}_all.deb"
+          dpkg-deb --root-owner-group -Zxz --build "$work/pkg" "$site/$deb"
+          cd "$site"
+          {
+            dpkg-deb -f "$deb"
+            printf 'Filename: ./%s\n' "$deb"
+            printf 'Size: %s\n' "$(wc -c < "$deb" | tr -d ' ')"
+            printf 'SHA256: %s\n\n' "$(sha256sum "$deb" | cut -d' ' -f1)"
+          } > Packages
+          gzip -9 -n -c Packages > Packages.gz
+          {
+            printf 'Origin: Prple AI\nDate: %s\nSHA256:\n' "$(date -Ru)"
+            for file in Packages Packages.gz; do
+              printf ' %s %s %s\n' \
+                "$(sha256sum "$file" | cut -d' ' -f1)" \
+                "$(wc -c < "$file" | tr -d ' ')" "$file"
+            done
+          } > Release
+          gpg --batch --yes --local-user "Prple AI repo" --pinentry-mode loopback \
+            --clearsign --output InRelease Release
+          gpg --batch --export "Prple AI repo" > prpleai.gpg
+          test -s prpleai.gpg
+          touch .nojekyll
+
+      - name: Configure Pages for Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/${GITHUB_REPOSITORY}/pages" --field build_type=workflow >/dev/null
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+
+      - name: Deploy Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME"
+          "$RUNNER_TEMP/site/prpleai_${VERSION}_all.deb"
+          --title "Prple AI $VERSION"
+          --generate-notes
+          --verify-tag
