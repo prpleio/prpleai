@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -20,8 +21,6 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    env:
-      GNUPGHOME: ${{ runner.temp }}/gnupg
     steps:
       - name: Check out release source
         uses: actions/checkout@v4
@@ -35,16 +34,31 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' prpleai.py)
-          tag_version="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF_NAME" != v* || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$version" != "$tag_version" ]]; then
-            echo "Tag $GITHUB_REF_NAME does not match package version $version." >&2
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid package version: $version." >&2
             exit 1
           fi
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF_NAME" != main ]]; then
+              echo "Manual releases must be dispatched from main." >&2
+              exit 1
+            fi
+            release_tag="v$version"
+          else
+            release_tag="$GITHUB_REF_NAME"
+            tag_version="${release_tag#v}"
+            if [[ "$release_tag" != v* || "$version" != "$tag_version" ]]; then
+              echo "Tag $release_tag does not match package version $version." >&2
+              exit 1
+            fi
+          fi
+          tag_commit=$(git rev-parse --verify "refs/tags/$release_tag^{commit}")
+          git merge-base --is-ancestor "$tag_commit" origin/main || {
             echo "Release tags must point to a commit on main." >&2
             exit 1
           }
           echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
 
       - name: Import release signing key
         env:
@@ -56,7 +70,9 @@ jobs:
             echo "Repository secret GPG_PRIVATE_KEY is missing." >&2
             exit 1
           }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
           install -d -m 700 "$GNUPGHOME"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
           printf '%s' "$GPG_PRIVATE_KEY" | base64 --decode > "$RUNNER_TEMP/prpleai-signing-key"
           gpg --batch --import "$RUNNER_TEMP/prpleai-signing-key"
           rm -f "$RUNNER_TEMP/prpleai-signing-key"
@@ -130,8 +146,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.value }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: >-
-          gh release create "$GITHUB_REF_NAME"
+          gh release create "$RELEASE_TAG"
           "$RUNNER_TEMP/site/prpleai_${VERSION}_all.deb"
           --title "Prple AI $VERSION"
           --generate-notes
