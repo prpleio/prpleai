@@ -77,13 +77,24 @@ jobs:
           gpg --batch --import "$RUNNER_TEMP/prpleai-signing-key"
           rm -f "$RUNNER_TEMP/prpleai-signing-key"
           gpg --batch --list-secret-keys "Prple AI repo" >/dev/null
+          expected=$(gpg --batch --with-colons --show-keys docs/prpleai.gpg | awk -F: '$1 == "fpr" { print $10; exit }')
+          actual=$(gpg --batch --with-colons --list-secret-keys "Prple AI repo" | awk -F: '$1 == "fpr" { print $10; exit }')
+          if [[ -z "$expected" || "$actual" != "$expected" ]]; then
+            echo "GPG_PRIVATE_KEY does not match the published repository key." >&2
+            exit 1
+          fi
 
       - name: Build signed Termux repository
         env:
           VERSION: ${{ steps.version.outputs.value }}
+          GPG_PRIVATE_KEY_PASSPHRASE: ${{ secrets.GPG_PRIVATE_KEY_PASSPHRASE }}
         shell: bash
         run: |
           set -euo pipefail
+          test -n "$GPG_PRIVATE_KEY_PASSPHRASE" || {
+            echo "Repository secret GPG_PRIVATE_KEY_PASSPHRASE is required." >&2
+            exit 1
+          }
           work=$(mktemp -d)
           site="$RUNNER_TEMP/site"
           trap 'rm -rf "$work"' EXIT
@@ -122,8 +133,9 @@ jobs:
                 "$(wc -c < "$file" | tr -d ' ')" "$file"
             done
           } > Release
-          gpg --batch --yes --local-user "Prple AI repo" --pinentry-mode loopback \
-            --clearsign --output InRelease Release
+          printf '%s\n' "$GPG_PRIVATE_KEY_PASSPHRASE" |
+            gpg --batch --yes --local-user "Prple AI repo" --pinentry-mode loopback \
+              --passphrase-fd 0 --clearsign --output InRelease Release
           gpg --batch --export "Prple AI repo" > prpleai.gpg
           test -s prpleai.gpg
           touch .nojekyll
