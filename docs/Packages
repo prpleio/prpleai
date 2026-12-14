@@ -1,0 +1,11 @@
+Package: prpleai
+Version: 1.0.0
+Architecture: all
+Maintainer: prple.io
+Depends: python
+Homepage: https://github.com/imonss/prpleai
+Description: AI agent for the terminal
+Filename: ./prpleai_1.0.0_all.deb
+Size: 15724
+SHA256: c8d0a443af56398dc7d204d5e26cfec8cc66125def88c459df005b487fd400ed
+

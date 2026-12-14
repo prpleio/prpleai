@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prpleai"
+dynamic = ["version"]
+description = "AI agent for Termux and Linux terminals"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+prpleai = "prpleai:main"
+
+[tool.setuptools]
+py-modules = ["prpleai"]
+
+[tool.setuptools.dynamic]
+version = { attr = "prpleai.__version__" }
