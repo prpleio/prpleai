@@ -12,7 +12,7 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
@@ -309,10 +309,10 @@ DANGER = re.compile(
     r"\bfind\b.*-delete|\b(shred|truncate|pkill|killall)\b|\.(prpleai|purpleai|myagent)_config")
 
 def approve(cfg, danger):
-    if danger:
-        return input(paint(cfg, "error", "⚠ RISKY action. Type 'yes' to allow: ")).strip().lower() == "yes"
     if cfg["yolo"]:
         return True
+    if danger:
+        return input(paint(cfg, "error", "⚠ RISKY action. Type 'yes' to allow: ")).strip().lower() == "yes"
     ans = input(paint(cfg, "tool", "Allow? y = yes, n = no, a = always (until /yolo): ")).strip().lower()
     if ans == "a":
         cfg["yolo"] = True
@@ -776,7 +776,7 @@ def command(cfg, name, arg, history, pending):
     elif name == "/yolo":
         cfg["yolo"] = not cfg["yolo"]
         save_config(cfg)
-        print(f"Auto-approve: {'ON, saved (risky actions still ask)' if cfg['yolo'] else 'off, saved'}")
+        print(f"Auto-approve: {'ON, saved (all actions allowed)' if cfg['yolo'] else 'off, saved'}")
     elif name in ("/provider", "/theme"):
         options = list(PROVIDERS if name == "/provider" else THEMES)
         key = name[1:]
