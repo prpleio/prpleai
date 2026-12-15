@@ -18,7 +18,7 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, and
 - Attach source files, text files, and images to a request with `/attach PATH` or `@PATH`.
 - Switch providers and models, manage API keys, and customize terminal themes.
 - Save and resume conversations; add persistent agent rules.
-- Optional provider fallback and command-approval mode. Risky actions still require confirmation.
+- Optional provider fallback and command-approval mode. Automatic approval allows all actions, including file and shell operations.
 
 ## Installation in Termux
 
@@ -88,14 +88,14 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | `/load [NAME]` | Load a saved conversation |
 | `/copy` | Copy the last answer when a clipboard tool is available |
 | `/rules [TEXT]` | Add, view, remove, or replace agent rules |
-| `/yolo` | Toggle automatic approval; risky actions still ask |
+| `/yolo` | Toggle automatic approval; when enabled, all actions are allowed |
 | `/fallback` | Toggle automatic provider fallback |
 | `/exit` | Quit |
 
 Other supported input:
 
 - `--version` prints the installed version.
-- `--yolo` starts with automatic approval enabled; risky actions still ask for confirmation.
+- `--yolo` starts with automatic approval enabled; all actions are allowed without confirmation.
 - Prefix a shell command with `!` to run it directly yourself.
 - Mention a file as `@PATH` to attach it to the request.
 - Press Ctrl+D to quit.
