@@ -28,6 +28,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+
       - name: Verify release tag
         id: version
         shell: bash

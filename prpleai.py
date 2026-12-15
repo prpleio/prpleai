@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prple AI: a terminal AI agent for Termux / Linux / macOS."""
-import base64, codecs, difflib, getpass, json, mimetypes, os, random, re, shlex, shutil, signal
-import subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.request
+import base64, codecs, difflib, getpass, html.parser, ipaddress, json, mimetypes, os, random, re, shlex, shutil, signal
+import subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 try:
     import readline
@@ -12,14 +12,14 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
 SESSION_DIR = os.path.join(HOME, ".prpleai_sessions")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RETRYABLE = {0, 408, 429, 500, 502, 503, 504}   # 0 = network error
-PROVIDERS = ("google", "groq", "openrouter")
+PROVIDERS = ("google", "groq", "openrouter", "custom")
 MAX_STEPS, MAX_OUTPUT, MAX_HISTORY = 25, 6000, 400_000
 
 DEFAULT_INSTRUCTIONS = """\
@@ -54,9 +54,10 @@ THEMES = {
 }
 
 DEFAULTS = {
-    "provider": "google", "theme": "purple", "anim": True, 
+    "provider": "google", "theme": "purple", "anim": True, "websearch": False,
     "fallback": True, "timeout": 180, "yolo": False,
-    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b", "openrouter": "openrouter/free"},
+    "custom_url": "http://localhost:11434/v1",
+    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b", "openrouter": "openrouter/free", "custom": "llama3.2"},
     "keys": {p: [] for p in PROVIDERS}, "active": {p: 0 for p in PROVIDERS},
 }
 ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
@@ -100,7 +101,7 @@ def save_config(cfg):
     os.chmod(CONFIG_PATH, 0o600)
 
 def keys_for(cfg, prov):
-    env = os.environ.get(ENV_KEYS[prov], "")
+    env = os.environ.get(ENV_KEYS.get(prov, ""), "")
     return cfg["keys"].get(prov) or ([env] if env else [])
 
 def key_index(cfg, prov):
@@ -113,9 +114,41 @@ def api_key(cfg, prov):
 def key_name(i, key):
     return f"Key {i + 1}  ····{key[-4:]}"
 
+def masked_input(prompt):
+    """Read an API key without echoing its characters."""
+    if not sys.stdin.isatty() or not termios:
+        return getpass.getpass(prompt)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    value = bytearray()
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        while True:
+            char = os.read(fd, 1)
+            if char in (b"\r", b"\n"):
+                sys.stdout.write("\n")
+                return value.decode("utf-8", errors="strict")
+            if char in (b"\x03", b"\x04"):
+                if char == b"\x03":
+                    raise KeyboardInterrupt
+                raise EOFError
+            if char in (b"\x7f", b"\x08"):
+                if value:
+                    value.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+            elif char and char >= b" ":
+                value.extend(char)
+                sys.stdout.write("*")
+                sys.stdout.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
 def add_keys(cfg, prov):
     while True:
-        key = getpass.getpass(f"Paste {prov} API key (hidden, Enter to finish): ").strip()
+        key = masked_input(f"Paste {prov} API key (masked with *; Enter to finish): ").strip()
         if not key:
             return
         if key in cfg["keys"][prov]:
@@ -148,6 +181,37 @@ def manage_keys(cfg, prov):
             cfg["active"][prov] = names.index(choice)
             save_config(cfg)
             return print(f"Now using {choice}")
+
+def custom_endpoint(cfg):
+    value = str(cfg.get("custom_url", "")).strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(value)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password
+            or parsed.query or parsed.fragment):
+        raise ValueError("Custom server URL must be an HTTP(S) URL without embedded credentials.")
+    try:
+        parsed.port
+    except ValueError as e:
+        raise ValueError("Custom server URL has an invalid port.") from e
+    if not parsed.path:
+        value += "/v1"
+    return value
+
+def configure_custom_provider(cfg):
+    current = cfg.get("custom_url", DEFAULTS["custom_url"])
+    url = input(f"OpenAI-compatible server URL [{current}]: ").strip()
+    try:
+        endpoint = custom_endpoint({"custom_url": url or current})
+    except ValueError as e:
+        say(cfg, "error", str(e))
+        return False
+    model = input(f"Model name [{cfg['models']['custom']}]: ").strip()
+    cfg["custom_url"] = endpoint
+    if model:
+        cfg["models"]["custom"] = model
+    save_config(cfg)
+    say(cfg, "banner", f"Custom provider → {cfg['custom_url']} ({cfg['models']['custom']})")
+    print("Use /key custom to add an API key; Ollama can be used without one.")
+    return True
 
 def paint(cfg, role, text):
     return THEMES.get(cfg["theme"], THEMES["purple"])[role] + text + "\033[0m"
@@ -387,11 +451,138 @@ def write_file(cfg, args):
         return f"Error: {e}"
     return f"Saved {path}" + (" (backup: .bak)" if old else "")
 
-TOOLS = {"run_shell": run_shell, "write_file": write_file}
+def web_approval(cfg, action):
+    action = clean(action)[:180]
+    return input(paint(cfg, "tool", f"Allow web access to {action}? y = yes, n = no: ")).strip().lower() == "y"
+
+def public_web_url(url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        if parsed.scheme not in ("http", "https") or not host or parsed.username or parsed.password:
+            return False
+        parsed.port
+        if host.lower() in ("localhost",) or host.lower().endswith((".localhost", ".local", ".internal")):
+            return False
+        try:
+            address = ipaddress.ip_address(host)
+            if not address.is_global:
+                return False
+        except ValueError:
+            pass
+        return True
+    except ValueError:
+        return False
+
+class PageText(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.suppressed = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "svg"):
+            self.suppressed += 1
+        elif tag in ("p", "div", "br", "li", "h1", "h2", "h3", "tr"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "svg") and self.suppressed:
+            self.suppressed -= 1
+        elif tag in ("p", "div", "li", "h1", "h2", "h3", "tr"):
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.suppressed:
+            self.parts.append(data)
+
+    def text(self):
+        return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", "".join(self.parts))).strip()
+
+class SearchResults(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items, self.current, self.capture = [], None, None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = attrs.get("class", "").split()
+        if tag == "a" and "result__a" in classes:
+            self.current = [attrs.get("href", ""), "", ""]
+            self.items.append(self.current)
+            self.capture = "title"
+        elif tag in ("div", "a") and "result__snippet" in classes:
+            self.current = self.items[-1] if self.items else None
+            self.capture = "snippet"
+
+    def handle_endtag(self, tag):
+        if (tag == "a" and self.capture == "title") or (tag == "div" and self.capture == "snippet"):
+            self.capture = None
+
+    def handle_data(self, data):
+        if self.capture and self.current:
+            self.current[1 if self.capture == "title" else 2] += data
+
+class PublicRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_web_url(newurl):
+            raise urllib.error.HTTPError(newurl, code, "Redirect to a non-public URL was blocked.", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def fetch_web(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "PrpleAI/1.0 (+https://github.com/prpleio/prpleai)"})
+    opener = urllib.request.build_opener(PublicRedirect)
+    with opener.open(req, timeout=20) as response:
+        content_type = response.headers.get("Content-Type", "")
+        data = response.read(1_000_001)
+    if "text/html" not in content_type.lower():
+        raise ValueError(f"Expected an HTML page, got {content_type or 'unknown content type'}.")
+    if len(data) > 1_000_000:
+        data = data[:1_000_000]
+    return data.decode("utf-8", errors="replace")
+
+def web_search(cfg, args):
+    query = str(args.get("query", "")).strip()
+    if not query:
+        return "Error: search query is required."
+    if len(query) > 500:
+        return "Error: search query must be 500 characters or fewer."
+    if not cfg.get("websearch"):
+        return "Web search is off. Enable it with /websearch."
+    if not web_approval(cfg, f"search for {query!r} using DuckDuckGo"):
+        return "User denied web access."
+    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
+    parser = SearchResults()
+    parser.feed(fetch_web(url))
+    results = [f"{title.strip()}\n{urllib.parse.urljoin('https://duckduckgo.com', link)}\n{snippet.strip()}"
+               for link, title, snippet in parser.items[:8] if title.strip()]
+    return "\n\n".join(results) if results else "No search results were returned."
+
+def read_webpage(cfg, args):
+    url = str(args.get("url", "")).strip()
+    if not cfg.get("websearch"):
+        return "Web search is off. Enable it with /websearch."
+    if len(url) > 2000:
+        return "Error: page URL is too long."
+    if not public_web_url(url):
+        return "Error: only public HTTP(S) web pages can be read."
+    if not web_approval(cfg, f"read {url}"):
+        return "User denied web access."
+    parser = PageText()
+    parser.feed(fetch_web(url))
+    text = parser.text()
+    return text[:20000] + ("\n[page truncated]" if len(text) > 20000 else "")
+
+TOOLS = {"run_shell": run_shell, "write_file": write_file,
+         "web_search": web_search, "read_webpage": read_webpage}
 SPECS = [
     ("run_shell", "Execute a shell command in the terminal.", ["command"]),
     ("write_file", "Create or overwrite a text file with the full content.", ["path", "content"]),
+    ("web_search", "Search the web for relevant information. Requires web search to be enabled.", ["query"]),
+    ("read_webpage", "Read the text content of a public web page by URL. Requires web search to be enabled.", ["url"]),
 ]
+
+def specs_for(cfg):
+    return SPECS if cfg.get("websearch") else SPECS[:2]
 
 # ---------- network ----------
 class ApiError(RuntimeError):
@@ -413,6 +604,28 @@ def request(url, headers, payload=None, retries=3, no_retry=()):
         if err.code not in RETRYABLE or err.code in no_retry or attempt == retries:
             raise err
         time.sleep(2 * 2 ** attempt + random.random())
+
+def stream_events(url, headers, payload):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"User-Agent": "PrpleAI/3.0", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as response:
+            for raw in response:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                if data:
+                    try:
+                        yield json.loads(data)
+                    except ValueError as e:
+                        raise ApiError(502, f"invalid streaming response: {e}") from e
+    except urllib.error.HTTPError as e:
+        raise ApiError(e.code, clean(e.read().decode(errors="replace"))[:400]) from e
+    except (OSError, ValueError) as e:
+        raise ApiError(0, e) from e
 
 # ---------- providers: one shared history, converted per API ----------
 def to_gemini(history):
@@ -464,44 +677,72 @@ def to_openai(history):
             out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
     return out
 
-def ask_model(cfg, prov, history):
+def ask_model(cfg, prov, history, on_text=None):
     model, key = cfg["models"][prov], api_key(cfg, prov)
-    if not key:
+    if not key and prov != "custom":
         raise ApiError(401, f"missing {prov} key, run /key")
-    skip = (429,) if len(keys_for(cfg, prov)) > 1 else ()
     def schema(req, kind, string):
         return {"type": kind, "properties": {r: {"type": string} for r in req}, "required": req}
     if prov == "google":
-        data = request(f"https://generativelanguage.googleapis.com/v1beta/models/{model.replace('models/', '')}:generateContent",
-                       {"Content-Type": "application/json", "x-goog-api-key": key},
-                       {"systemInstruction": {"parts": [{"text": instructions()}]}, "contents": to_gemini(history),
-                        "tools": [{"functionDeclarations": [{"name": n, "description": d, "parameters": schema(r, "OBJECT", "STRING")}
-                                                            for n, d, r in SPECS]}]}, no_retry=skip)
-        cand = (data.get("candidates") or [{}])[0]
-        content = cand.get("content") or {}
-        if not content.get("parts"):
-            why = cand.get("finishReason") or data.get("promptFeedback")
-            raise ApiError(422, f"Gemini returned no answer ({why}). Try rephrasing.")
-        calls = [{"id": p["functionCall"].get("id") or f"call_{time.time_ns()}_{i}", "gid": p["functionCall"].get("id"),
-                  "name": p["functionCall"]["name"], "args": p["functionCall"].get("args") or {}}
-                 for i, p in enumerate(content["parts"]) if "functionCall" in p]
-        text = "\n".join(p["text"] for p in content["parts"] if "text" in p and not p.get("thought"))
-        return {"role": "assistant", "content": text.strip(), "tool_calls": calls, "gemini": content}
-    url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}[prov]
-    data = request(url + "/chat/completions", {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-                   {"model": model, "messages": to_openai(history), "tools": [
-                       {"type": "function", "function": {"name": n, "description": d, "parameters": schema(r, "object", "string")}}
-                       for n, d, r in SPECS]}, no_retry=skip)
-    if not data.get("choices"):
-        raise ApiError(502, f"empty response: {str(data.get('error', data))[:200]}")
-    msg, calls = data["choices"][0]["message"], []
-    for t in msg.get("tool_calls") or []:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model.replace('models/', '')}:streamGenerateContent?alt=sse"
+        parts = []
+        for event in stream_events(url, {"Content-Type": "application/json", "x-goog-api-key": key},
+                                   {"systemInstruction": {"parts": [{"text": instructions()}]},
+                                    "contents": to_gemini(history),
+                                    "tools": [{"functionDeclarations": [
+                                        {"name": n, "description": d, "parameters": schema(r, "OBJECT", "STRING")}
+                                        for n, d, r in specs_for(cfg)]}]}):
+            cand = (event.get("candidates") or [{}])[0]
+            for part in (cand.get("content") or {}).get("parts", []):
+                parts.append(part)
+                if "text" in part and not part.get("thought") and on_text:
+                    on_text(part["text"])
+        if not parts:
+            raise ApiError(422, "Gemini returned no answer. Try rephrasing.")
+        calls = [{"id": p["functionCall"].get("id") or f"call_{time.time_ns()}_{i}",
+                  "gid": p["functionCall"].get("id"), "name": p["functionCall"]["name"],
+                  "args": p["functionCall"].get("args") or {}}
+                 for i, p in enumerate(parts) if "functionCall" in p]
+        text = "".join(p["text"] for p in parts if "text" in p and not p.get("thought"))
+        return {"role": "assistant", "content": text.strip(), "tool_calls": calls, "gemini": {"role": "model", "parts": parts}}
+    if prov == "custom":
+        url = custom_endpoint(cfg)
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+    else:
+        url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}[prov]
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+    payload = {"model": model, "messages": to_openai(history), "stream": True, "tools": [
+        {"type": "function", "function": {"name": n, "description": d, "parameters": schema(r, "object", "string")}}
+        for n, d, r in specs_for(cfg)]}
+    content, calls = [], {}
+    for event in stream_events(url + "/chat/completions", headers, payload):
+        if event.get("error"):
+            raise ApiError(502, str(event["error"])[:400])
+        for choice in event.get("choices", []):
+            delta = choice.get("delta") or {}
+            chunk = delta.get("content")
+            if isinstance(chunk, str):
+                content.append(chunk)
+                if on_text:
+                    on_text(chunk)
+            for part in delta.get("tool_calls") or []:
+                item = calls.setdefault(part.get("index", len(calls)), {"id": "", "name": "", "arguments": ""})
+                item["id"] += part.get("id") or ""
+                function = part.get("function") or {}
+                item["name"] += function.get("name") or ""
+                item["arguments"] += function.get("arguments") or ""
+    if not content and not calls:
+        raise ApiError(502, "empty response from provider.")
+    for t in calls.values():
         try:
-            args = json.loads(t["function"]["arguments"] or "{}")
+            args = json.loads(t["arguments"] or "{}")
         except ValueError:
             args = {}
-        calls.append({"id": t["id"], "name": t["function"]["name"], "args": args if isinstance(args, dict) else {}})
-    return {"role": "assistant", "content": (msg.get("content") or "").strip(), "tool_calls": calls}
+        t["args"] = args if isinstance(args, dict) else {}
+    return {"role": "assistant", "content": "".join(content).strip(),
+            "tool_calls": [{"id": t["id"], "name": t["name"], "args": t["args"]} for t in calls.values()]}
 
 def fetch_models(cfg, prov=None):
     prov = prov or cfg["provider"]
@@ -514,6 +755,10 @@ def fetch_models(cfg, prov=None):
     if prov == "groq":
         data = request("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {key}"})
         return sorted(m["id"] for m in data["data"] if not any(x in m["id"] for x in ("whisper", "guard", "tts")))
+    if prov == "custom":
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        data = request(custom_endpoint(cfg) + "/models", headers)
+        return sorted(m["id"] for m in data.get("data", []))
     data = request("https://openrouter.ai/api/v1/models", {})
     return ["openrouter/free"] + sorted(m["id"] for m in data["data"] if m["id"].endswith(":free"))
 
@@ -576,14 +821,35 @@ def key_problem(e):
     """True when another API key could fix the error."""
     return e.code in (401, 402, 403, 429) or (e.code == 400 and "api key" in str(e).lower())
 
+class LiveReply:
+    def __init__(self, cfg, model):
+        self.cfg, self.model, self.started = cfg, model, False
+
+    def write(self, text):
+        text = clean(text)
+        if not text:
+            return
+        if not self.started:
+            print("\n" + paint(self.cfg, "banner", f"Prple AI ({self.model}):"))
+            self.started = True
+        print(paint(self.cfg, "agent", text), end="", flush=True)
+
+    def finish(self):
+        if self.started:
+            print()
+
 def ask_with_backup(cfg, prov, history, tried, tried_models):
     """Try another key, then a smaller model or provider. Returns (reply, provider)."""
     while True:
         tried.add((prov, key_index(cfg, prov)))
+        live = LiveReply(cfg, cfg["models"][prov])
         try:
-            with Spinner(cfg, f"Thinking ({prov}, Ctrl+C stops)"):
-                return ask_model(cfg, prov, history), prov
+            say(cfg, "tool", f"Thinking ({prov}, Ctrl+C stops)...")
+            reply = ask_model(cfg, prov, history, live.write)
+            live.finish()
+            return reply, prov
         except ApiError as e:
+            live.finish()
             count, now = len(keys_for(cfg, prov)), key_index(cfg, prov)
             spare = next((i % count for i in range(now + 1, now + count)
                           if (prov, i % count) not in tried), None) if count else None
@@ -603,7 +869,7 @@ def ask_with_backup(cfg, prov, history, tried, tried_models):
                     say(cfg, "tool", f"{prov} model {current} failed ({e.code}). Switching to smaller model {fallback}.")
                     continue
             used = {p for p, _ in tried}
-            alt = next((p for p in PROVIDERS if p not in used and keys_for(cfg, p)), None)
+            alt = next((p for p in PROVIDERS if p not in used and (p == "custom" or keys_for(cfg, p))), None)
             if not (cfg["fallback"] and alt and (e.code in RETRYABLE or key_problem(e))):
                 raise
             say(cfg, "tool", f"{prov} unavailable ({e.code}). Continuing with {alt}.")
@@ -622,12 +888,11 @@ def run_turn(cfg, history, text, images):
             history.append(msg)
             tried.clear()
             if not msg["tool_calls"]:
-                show_answer(cfg, cfg["models"][prov], msg["content"] or "(empty reply)")
+                if not msg["content"]:
+                    show_answer(cfg, cfg["models"][prov], "(empty reply)")
                 if time.time() - began > 20:
                     print("\a", end="")
                 return
-            if msg["content"]:
-                say(cfg, "dim", clean(msg["content"]))
             for t in msg["tool_calls"]:
                 tool = TOOLS.get(t["name"])
                 result = tool(cfg, t["args"]) if tool else "Error: unknown tool."
@@ -640,8 +905,10 @@ def run_turn(cfg, history, text, images):
 # ---------- commands ----------
 HELP = {
     "/help": "show this list", "/status": "current settings", "/provider": "switch AI provider",
+    "/providers": "configure an Ollama or OpenAI-compatible server",
     "/model": "pick a model (/model NAME sets it)", "/key": "add, switch or remove API keys", "/theme": "pick a colour theme",
     "/anim": "animations on/off",
+    "/websearch": "toggle approved web search and page reading",
     "/attach": "attach a file or screenshot", "/paste": "multi-line input",
     "/cd": "browse and change folder", "/retry": "redo last question", "/undo": "forget last exchange",
     "/new": "clear the chat", "/save": "save chat (/save NAME)", "/load": "load a saved chat",
@@ -765,9 +1032,12 @@ def command(cfg, name, arg, history, pending):
         print("Also: !ls runs a command yourself · @file attaches · Tab completes")
     elif name == "/status":
         p = cfg["provider"]
-        print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nKey      : {f'{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}' if keys_for(cfg, p) else 'missing'}\n"
+        key_status = (f"{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}" if keys_for(cfg, p)
+                      else "not required" if p == "custom" else "missing")
+        print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nKey      : {key_status}\n"
               f"Theme    : {cfg['theme']}\nFolder   : {os.getcwd()}\nMessages : {len(history)}\n"
-              f"Auto-run : {cfg['yolo']}\nFallback : {cfg['fallback']}")
+              f"Auto-run : {cfg['yolo']}\nFallback : {cfg['fallback']}\nWeb search: {cfg['websearch']}\n"
+                f"Custom URL: {cfg.get('custom_url', DEFAULTS['custom_url'])}")
     elif name in ("/anim", "/fallback"):
         k = name[1:]
         cfg[k] = not cfg[k]
@@ -777,6 +1047,13 @@ def command(cfg, name, arg, history, pending):
         cfg["yolo"] = not cfg["yolo"]
         save_config(cfg)
         print(f"Auto-approve: {'ON, saved (all actions allowed)' if cfg['yolo'] else 'off, saved'}")
+    elif name == "/websearch":
+        value = arg.lower()
+        cfg["websearch"] = value == "on" if value in ("on", "off") else not cfg["websearch"]
+        save_config(cfg)
+        print(f"Web search: {'on (each request still needs approval)' if cfg['websearch'] else 'off'}")
+    elif name == "/providers":
+        configure_custom_provider(cfg)
     elif name in ("/provider", "/theme"):
         options = list(PROVIDERS if name == "/provider" else THEMES)
         key = name[1:]
@@ -785,6 +1062,8 @@ def command(cfg, name, arg, history, pending):
             cfg[key] = choice   # chat history is kept across providers
             save_config(cfg)
             say(cfg, "banner", f"{key} → {choice}")
+            if choice == "custom":
+                configure_custom_provider(cfg)
     elif name == "/model":
         prov = cfg["provider"]
         if not arg:
@@ -1149,7 +1428,7 @@ def main():
                 text, images = result
             else:
                 text, images = inline_mentions(line, pending), []
-            if not api_key(cfg, cfg["provider"]):
+            if not api_key(cfg, cfg["provider"]) and cfg["provider"] != "custom":
                 add_keys(cfg, cfg["provider"])
                 if not api_key(cfg, cfg["provider"]):
                     continue
