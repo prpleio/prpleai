@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "prpleai"
 dynamic = ["version"]
-description = "Lightweight Python terminal AI coding agent for Termux, Linux, and macOS"
+description = "Lightweight Python terminal AI coding agent for Termux, Linux, macOS, and Windows"
 readme = "README.md"
 requires-python = ">=3.8"
 keywords = ["termux", "cli", "ai-agent", "terminal", "gemini", "groq", "openrouter", "coding-assistant"]
@@ -16,6 +16,7 @@ classifiers = [
     "Operating System :: OS Independent",
     "Operating System :: POSIX",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
 ]

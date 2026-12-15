@@ -52,15 +52,24 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(answer["content"], "first second")
         self.assertEqual(emitted, ["first", " second"])
 
-    def test_web_access_needs_enablement_and_per_request_approval(self):
+    def test_web_access_needs_enablement_but_skips_approval_when_enabled(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
         cfg["websearch"] = False
         self.assertIn("off", prpleai.web_search(cfg, {"query": "example"}))
         cfg["websearch"] = True
-        cfg["yolo"] = True
-        with mock.patch("builtins.input", return_value="n"), mock.patch.object(prpleai, "fetch_web") as fetch:
-            self.assertEqual(prpleai.web_search(cfg, {"query": "example"}), "User denied web access.")
-        fetch.assert_not_called()
+        with mock.patch("builtins.input", side_effect=AssertionError("web search must not prompt")), \
+                mock.patch.object(prpleai, "fetch_web", return_value=(
+                    '<a class="result__a" href="/result">A result</a>')) as fetch:
+            result = prpleai.web_search(cfg, {"query": "example"})
+        self.assertIn("A result", result)
+        fetch.assert_called_once()
+
+    def test_webpage_read_skips_approval_when_enabled(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["websearch"] = True
+        with mock.patch("builtins.input", side_effect=AssertionError("web read must not prompt")), \
+                mock.patch.object(prpleai, "fetch_web", return_value="<p>Page text</p>"):
+            self.assertEqual(prpleai.read_webpage(cfg, {"url": "https://example.com"}), "Page text")
 
     def test_web_reader_rejects_non_public_urls(self):
         self.assertFalse(prpleai.public_web_url("http://127.0.0.1/admin"))
@@ -107,6 +116,41 @@ class FeatureTests(unittest.TestCase):
             live.finish()
         self.assertIn(prpleai.THEMES["emerald"]["agent"], output.getvalue())
         self.assertIn("Live", output.getvalue())
+
+    def test_banner_renders_logo_with_depth(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["anim"] = False
+        output = io.StringIO()
+        with mock.patch.object(prpleai.shutil, "get_terminal_size", return_value=mock.Mock(columns=80)), \
+                contextlib.redirect_stdout(output):
+            prpleai.banner(cfg)
+        self.assertIn("▐", output.getvalue())
+        self.assertIn("▔", output.getvalue())
+
+    def test_additional_themes_are_available(self):
+        self.assertTrue({"synthwave", "neon", "arctic"}.issubset(prpleai.THEMES))
+
+    def test_powershell_command_quotes_embedded_apostrophes(self):
+        script = prpleai.powershell_script("Write-Output 'it''s ready'", "C:\\Users\\O'Brien\\cwd")
+        self.assertIn("Invoke-Expression 'Write-Output ''it''''s ready'''", script)
+        self.assertIn("[IO.File]::WriteAllText('C:\\Users\\O''Brien\\cwd'", script)
+
+    def test_notifications_can_be_disabled(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        output = io.StringIO()
+        with mock.patch.object(prpleai, "save_config") as save, contextlib.redirect_stdout(output):
+            prpleai.command(cfg, "/notify", "off", [], [])
+        self.assertFalse(cfg["notifications"])
+        save.assert_called_once_with(cfg)
+
+    def test_notifications_use_linux_desktop_service(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        with mock.patch.object(prpleai.os, "name", "posix"), \
+                mock.patch.object(prpleai.shutil, "which", side_effect=lambda name: "/usr/bin/notify-send"
+                                  if name == "notify-send" else None), \
+                mock.patch.object(prpleai.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            prpleai.notify(cfg, "Done", "Task complete")
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/notify-send", "Done", "Task complete"])
 
 
 if __name__ == "__main__":
