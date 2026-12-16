@@ -1,6 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="1600" viewBox="0 0 720 1600" role="img" aria-labelledby="title description">
   <title id="title">Prple AI running in a Termux terminal</title>
   <desc id="description">A recreated Android screenshot showing the Prple AI terminal logo, help commands, and mobile keyboard.</desc>
+  <defs>
+    <linearGradient id="logo-face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff70ff"/>
+      <stop offset="1" stop-color="#bd00d1"/>
+    </linearGradient>
+  </defs>
   <rect width="720" height="1600" fill="#000"/>
   <g font-family="DejaVu Sans Mono, Consolas, monospace">
     <g fill="#f3f3f3" font-size="21">
@@ -21,9 +27,11 @@
       <text x="86" y="19" fill="#aab4cf" font-size="16">⌂  □  ▣  10:27</text>
     </g>
     <text x="5" y="136" fill="#00ff63" font-size="25">❯ prpleai</text>
-    <text x="61" y="292" fill="#e900ed" font-size="148" font-weight="700" letter-spacing="-13">PRPLE AI</text>
-    <path d="M96 296 H631" stroke="#ff9aff" stroke-width="4" opacity=".8"/>
-    <path d="M626 165 V297 H631 V171 Z" fill="#ff9aff"/>
+    <g font-size="148" font-weight="700" letter-spacing="-13">
+      <text x="61" y="300" fill="#62006f">PRPLE AI</text>
+      <text x="61" y="296" fill="#850091">PRPLE AI</text>
+      <text x="61" y="292" fill="url(#logo-face)" stroke="#ffb5ff" stroke-width="1">PRPLE AI</text>
+    </g>
     <text x="266" y="368" fill="#e887ff" font-size="23">by: @prple.io</text>
     <text x="227" y="420" fill="#9715fa" font-size="23">Type / for commands</text>
     <text x="185" y="447" fill="#9715fa" font-size="23">@ for files · Ctrl+D quits</text>
@@ -36,9 +44,9 @@
         <text x="8" y="646">/model</text><text x="8" y="674">/theme</text><text x="8" y="702">/anim</text>
         <text x="8" y="730">/websearch</text><text x="8" y="758">/notify</text><text x="8" y="786">/attach</text>
         <text x="8" y="814">/paste</text><text x="8" y="842">/cd</text><text x="8" y="870">/retry</text>
-        <text x="8" y="898">/undo</text><text x="8" y="926">/new</text><text x="8" y="954">/save</text>
-        <text x="8" y="982">/load</text><text x="8" y="1010">/copy</text><text x="8" y="1038">/rules</text>
-        <text x="8" y="1066">/yolo</text><text x="8" y="1094">/fallback</text><text x="8" y="1122">/exit</text>
+        <text x="8" y="898">/undo</text><text x="8" y="926">/new</text>        <text x="8" y="954">/history</text>
+        <text x="8" y="982">/copy</text><text x="8" y="1010">/rules</text>
+        <text x="8" y="1038">/yolo</text><text x="8" y="1066">/fallback</text><text x="8" y="1094">/exit</text>
       </g>
       <g fill="#f3f3f3">
         <text x="150" y="562">show this list</text><text x="150" y="590">current settings</text>
@@ -49,10 +57,10 @@
         <text x="150" y="786">attach a file or screenshot</text><text x="150" y="814">multi-line input</text>
         <text x="150" y="842">browse and change folder</text><text x="150" y="870">redo last question</text>
         <text x="150" y="898">forget last exchange</text><text x="150" y="926">clear the chat</text>
-        <text x="150" y="954">save chat (/save NAME)</text><text x="150" y="982">load a saved chat</text>
-        <text x="150" y="1010">copy last answer</text><text x="150" y="1038">add, view or remove agent rules</text>
-        <text x="150" y="1066">auto-approve on/off</text><text x="150" y="1094">model/provider fallback</text>
-        <text x="150" y="1122">quit</text>
+        <text x="150" y="954">continue or delete a previous chat</text>
+        <text x="150" y="982">copy last answer</text><text x="150" y="1010">add, view or remove agent rules</text>
+        <text x="150" y="1038">auto-approve on/off</text><text x="150" y="1066">model/provider fallback</text>
+        <text x="150" y="1094">quit</text>
       </g>
     </g>
     <text x="7" y="1208" fill="#f3f3f3" font-size="21">Also: !ls runs a command yourself · @file attaches · Tab</text>
