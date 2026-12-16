@@ -1,6 +1,9 @@
 import contextlib
 import copy
 import io
+import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -172,6 +175,71 @@ class FeatureTests(unittest.TestCase):
         self.assertIn("▐", output.getvalue())
         self.assertIn("▔", output.getvalue())
         self.assertIn("░", output.getvalue())
+
+    def test_every_logo_glyph_has_its_own_extrusion(self):
+        for letter in "PRLEAI":
+            with self.subTest(letter=letter):
+                rendered = "\n".join(prpleai.logo_word(prpleai.BIG, letter))
+                self.assertIn("█", rendered)
+                self.assertIn("▓", rendered)
+
+    def test_chat_history_is_automatically_persisted_and_restored(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(prpleai, "SESSION_DIR", directory), \
+                mock.patch.object(prpleai, "ACTIVE_SESSION_ID", None):
+            messages = [{"role": "user", "content": "Build a small tool"}]
+            prpleai.save_session(messages)
+            session_id = prpleai.ACTIVE_SESSION_ID
+            self.assertEqual(prpleai.load_active_session(), messages)
+            self.assertEqual(prpleai.list_sessions()[0]["id"], session_id)
+            self.assertTrue(os.path.isfile(os.path.join(directory, ".active")))
+
+    def test_history_continues_legacy_saved_chats(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(prpleai, "SESSION_DIR", directory), \
+                mock.patch.object(prpleai, "ACTIVE_SESSION_ID", None):
+            messages = [{"role": "user", "content": "Earlier request"}]
+            with open(os.path.join(directory, "old-chat.json"), "w", encoding="utf-8") as f:
+                json.dump(messages, f)
+            choices = iter([None, "Continue"])
+
+            def choose(cfg, title, options):
+                choice = next(choices)
+                return options[0] if choice is None else choice
+
+            history, pending = [], ["attachment.txt"]
+            with mock.patch.object(prpleai, "menu", side_effect=choose), contextlib.redirect_stdout(io.StringIO()):
+                prpleai.command(copy.deepcopy(prpleai.DEFAULTS), "/history", "", history, pending)
+            self.assertEqual(history, messages)
+            self.assertEqual(pending, [])
+            self.assertEqual(prpleai.ACTIVE_SESSION_ID, "old-chat")
+
+    def test_history_can_delete_a_chat_and_removes_save_load_commands(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(prpleai, "SESSION_DIR", directory), \
+                mock.patch.object(prpleai, "ACTIVE_SESSION_ID", None):
+            with open(os.path.join(directory, "old-chat.json"), "w", encoding="utf-8") as f:
+                json.dump([{"role": "user", "content": "Earlier request"}], f)
+            prpleai.set_active_session("old-chat")
+            choices = iter([None, "Delete", "Delete"])
+
+            def choose(cfg, title, options):
+                choice = next(choices)
+                return options[0] if choice is None else choice
+
+            history, pending = [{"role": "user", "content": "Earlier request"}], ["attachment.txt"]
+            with mock.patch.object(prpleai, "menu", side_effect=choose), contextlib.redirect_stdout(io.StringIO()):
+                prpleai.command(copy.deepcopy(prpleai.DEFAULTS), "/history", "", history, pending)
+            self.assertFalse(os.path.exists(os.path.join(directory, "old-chat.json")))
+            self.assertEqual(history, [])
+            self.assertEqual(pending, [])
+            self.assertIsNone(prpleai.ACTIVE_SESSION_ID)
+            self.assertIn("/history", prpleai.HELP)
+            self.assertNotIn("/save", prpleai.HELP)
+            self.assertNotIn("/load", prpleai.HELP)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                prpleai.command(copy.deepcopy(prpleai.DEFAULTS), "/save", "unused", [], [])
+            self.assertIn("Unknown command", output.getvalue())
 
     def test_additional_themes_are_available(self):
         self.assertTrue({"synthwave", "neon", "arctic"}.issubset(prpleai.THEMES))

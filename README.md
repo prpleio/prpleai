@@ -17,7 +17,7 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, mac
 - Sends desktop/mobile notifications when tasks finish, errors occur, or an action needs approval; notification support uses available system tools.
 - Attach source files, text files, and images to a request with `/attach PATH` or `@PATH`.
 - Switch providers and models, manage API keys immediately after selecting a provider, and customize terminal themes, including cyberpunk-inspired palettes.
-- Save and resume conversations; add persistent agent rules.
+- Automatically save conversations; use `/history` to continue or delete previous chats, and add persistent agent rules.
 - Automatic model/provider fallback and network reconnection retries; `/yolo` controls file and shell approvals, while `/websearch` independently allows automatic web access.
 
 ## Installation in Termux
@@ -87,7 +87,7 @@ Enable `/websearch` to allow the AI to search DuckDuckGo and read public web pag
 
 Notifications are on by default and can be toggled with `/notify`. Termux uses `termux-notification` (install the Termux:API package/app); Linux uses `notify-send` when available; Windows uses PowerShell's notification balloon. A terminal bell is used if no native notification service is available.
 
-The app also uses `~/.prpleai_instructions.txt` for custom agent rules and `~/.prpleai_sessions/` for saved conversations.
+The app also uses `~/.prpleai_instructions.txt` for custom agent rules and `~/.prpleai_sessions/` for chat history. Chats are saved automatically.
 
 ## Usage & Slash Commands
 
@@ -109,8 +109,7 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | `/retry` | Retry the last question |
 | `/undo` | Remove the last exchange from chat memory |
 | `/new` | Clear the conversation |
-| `/save [NAME]` | Save the conversation |
-| `/load [NAME]` | Load a saved conversation |
+| `/history` | Continue or delete a previous chat |
 | `/copy` | Copy the last answer when a clipboard tool is available |
 | `/rules [TEXT]` | Add, view, remove, or replace agent rules |
 | `/yolo` | Toggle automatic approval; when enabled, all actions are allowed |
