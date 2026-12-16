@@ -113,6 +113,8 @@ jobs:
           trap 'rm -rf "$work"' EXIT
           mkdir -p "$work/pkg/DEBIAN" "$work/pkg/data/data/com.termux/files/usr/bin" "$site"
           cp -a docs/. "$site/"
+          mkdir -p "$site/assets"
+          cp assets/demo.svg "$site/assets/demo.svg"
           rm -f "$site"/prpleai_*.deb
 
           printf '#!/data/data/com.termux/files/usr/bin/python3\n' > "$work/pkg/data/data/com.termux/files/usr/bin/prpleai"
