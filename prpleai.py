@@ -12,14 +12,14 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
 SESSION_DIR = os.path.join(HOME, ".prpleai_sessions")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RETRYABLE = {0, 408, 429, 500, 502, 503, 504}   # 0 = network error
-PROVIDERS = ("google", "groq", "openrouter", "custom")
+PROVIDERS = ("google", "groq", "openrouter")
 MAX_STEPS, MAX_OUTPUT, MAX_HISTORY = 25, 6000, 400_000
 
 DEFAULT_INSTRUCTIONS = """\
@@ -60,8 +60,7 @@ THEMES = {
 DEFAULTS = {
     "provider": "google", "theme": "purple", "anim": True, "websearch": False, "notifications": True,
     "fallback": True, "timeout": 180, "yolo": False,
-    "custom_url": "http://localhost:11434/v1",
-    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b", "openrouter": "openrouter/free", "custom": "llama3.2"},
+    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b", "openrouter": "openrouter/free"},
     "keys": {p: [] for p in PROVIDERS}, "active": {p: 0 for p in PROVIDERS},
 }
 ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
@@ -94,6 +93,10 @@ def load_config():
     for p, v in cfg["keys"].items():   # old format: one key as text
         if isinstance(v, str):
             cfg["keys"][p] = [v] if v else []
+    cfg["provider"] = cfg["provider"] if cfg["provider"] in PROVIDERS else DEFAULTS["provider"]
+    for key in ("keys", "active", "models"):
+        cfg[key].pop("custom", None)
+    cfg.pop("custom_url", None)
     cfg.pop("plain", None)
     cfg.pop("speak", None)
     return cfg
@@ -186,37 +189,6 @@ def manage_keys(cfg, prov):
             save_config(cfg)
             return print(f"Now using {choice}")
 
-def custom_endpoint(cfg):
-    value = str(cfg.get("custom_url", "")).strip().rstrip("/")
-    parsed = urllib.parse.urlsplit(value)
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password
-            or parsed.query or parsed.fragment):
-        raise ValueError("Custom server URL must be an HTTP(S) URL without embedded credentials.")
-    try:
-        parsed.port
-    except ValueError as e:
-        raise ValueError("Custom server URL has an invalid port.") from e
-    if not parsed.path:
-        value += "/v1"
-    return value
-
-def configure_custom_provider(cfg):
-    current = cfg.get("custom_url", DEFAULTS["custom_url"])
-    url = input(f"OpenAI-compatible server URL [{current}]: ").strip()
-    try:
-        endpoint = custom_endpoint({"custom_url": url or current})
-    except ValueError as e:
-        say(cfg, "error", str(e))
-        return False
-    model = input(f"Model name [{cfg['models']['custom']}]: ").strip()
-    cfg["custom_url"] = endpoint
-    if model:
-        cfg["models"]["custom"] = model
-    save_config(cfg)
-    say(cfg, "banner", f"Custom provider → {cfg['custom_url']} ({cfg['models']['custom']})")
-    print("Use /key custom to add an API key; Ollama can be used without one.")
-    return True
-
 def paint(cfg, role, text):
     return THEMES.get(cfg["theme"], THEMES["purple"])[role] + text + "\033[0m"
 
@@ -295,6 +267,20 @@ class Spinner:
         if self.thread:
             self.thread.join()
             print("\r\033[K", end="", flush=True)
+
+def wait_for_network(cfg, delay):
+    label = "Waiting for the network"
+    if not (cfg["anim"] and sys.stdout.isatty()):
+        say(cfg, "tool", label + "...")
+        time.sleep(delay)
+        return
+    ticks = max(1, int(delay * 10))
+    for i in range(ticks):
+        start = i % 11
+        bar = " " * start + "█" * 4 + " " * (6 - start)
+        print("\r\033[K" + paint(cfg, "tool", f"{label} [{bar}]"), end="", flush=True)
+        time.sleep(0.1)
+    print("\r\033[K", end="", flush=True)
 
 def show_answer(cfg, label, text):
     """Light Markdown rendering with an optional typing animation."""
@@ -594,12 +580,23 @@ class PublicRedirect(urllib.request.HTTPRedirectHandler):
             raise urllib.error.HTTPError(newurl, code, "Redirect to a non-public URL was blocked.", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-def fetch_web(url):
+def fetch_web(url, cfg=None):
     req = urllib.request.Request(url, headers={"User-Agent": "PrpleAI/1.0 (+https://github.com/prpleio/prpleai)"})
     opener = urllib.request.build_opener(PublicRedirect)
-    with opener.open(req, timeout=20) as response:
-        content_type = response.headers.get("Content-Type", "")
-        data = response.read(1_000_001)
+    delay = 1
+    while True:
+        try:
+            with opener.open(req, timeout=20) as response:
+                content_type = response.headers.get("Content-Type", "")
+                data = response.read(1_000_001)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 408:
+                raise
+        except (OSError, urllib.error.URLError):
+            pass
+        wait_for_network(cfg or DEFAULTS, delay)
+        delay = min(delay * 2, 30)
     if "text/html" not in content_type.lower():
         raise ValueError(f"Expected an HTML page, got {content_type or 'unknown content type'}.")
     if len(data) > 1_000_000:
@@ -618,7 +615,7 @@ def web_search(cfg, args):
         return "Web search is off. Enable it with /websearch."
     url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
     parser = SearchResults()
-    parser.feed(fetch_web(url))
+    parser.feed(fetch_web(url, cfg))
     results = [f"{title.strip()}\n{urllib.parse.urljoin('https://duckduckgo.com', link)}\n{snippet.strip()}"
                for link, title, snippet in parser.items[:8] if title.strip()]
     return "\n\n".join(results) if results else "No search results were returned."
@@ -634,7 +631,7 @@ def read_webpage(cfg, args):
     if not web_approval(cfg, f"read {url}"):
         return "Web search is off. Enable it with /websearch."
     parser = PageText()
-    parser.feed(fetch_web(url))
+    parser.feed(fetch_web(url, cfg))
     text = parser.text()
     return text[:20000] + ("\n[page truncated]" if len(text) > 20000 else "")
 
@@ -656,20 +653,31 @@ class ApiError(RuntimeError):
         super().__init__(f"HTTP {code}: {msg}" if code else f"Network error: {msg}")
         self.code = code
 
-def request(url, headers, payload=None, retries=3, no_retry=()):
+def request(url, headers, payload=None, retries=3, no_retry=(), cfg=None):
     body = None if payload is None else json.dumps(payload).encode()
-    for attempt in range(retries + 1):
+    attempt, delay = 0, 1
+    while True:
         try:
             req = urllib.request.Request(url, data=body, headers={"User-Agent": "PrpleAI/3.0", **headers})
             with urllib.request.urlopen(req, timeout=90) as resp:
-                return json.loads(resp.read().decode())
+                data = resp.read().decode()
         except urllib.error.HTTPError as e:
             err = ApiError(e.code, clean(e.read().decode(errors="replace"))[:400])
-        except (OSError, ValueError) as e:
+        except (OSError, urllib.error.URLError) as e:
             err = ApiError(0, e)
+        else:
+            try:
+                return json.loads(data)
+            except ValueError as e:
+                raise ApiError(502, f"invalid JSON response: {e}") from e
+        if err.code in (0, 408):
+            wait_for_network(cfg or DEFAULTS, delay)
+            delay = min(delay * 2, 30)
+            continue
         if err.code not in RETRYABLE or err.code in no_retry or attempt == retries:
             raise err
         time.sleep(2 * 2 ** attempt + random.random())
+        attempt += 1
 
 def stream_events(url, headers, payload):
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
@@ -745,8 +753,8 @@ def to_openai(history):
 
 def ask_model(cfg, prov, history, on_text=None):
     model, key = cfg["models"][prov], api_key(cfg, prov)
-    if not key and prov != "custom":
-        raise ApiError(401, f"missing {prov} key, run /key")
+    if not key:
+        raise ApiError(401, f"missing {prov} key, select the provider with /provider")
     def schema(req, kind, string):
         return {"type": kind, "properties": {r: {"type": string} for r in req}, "required": req}
     if prov == "google":
@@ -771,14 +779,8 @@ def ask_model(cfg, prov, history, on_text=None):
                  for i, p in enumerate(parts) if "functionCall" in p]
         text = "".join(p["text"] for p in parts if "text" in p and not p.get("thought"))
         return {"role": "assistant", "content": text.strip(), "tool_calls": calls, "gemini": {"role": "model", "parts": parts}}
-    if prov == "custom":
-        url = custom_endpoint(cfg)
-        headers = {"Content-Type": "application/json"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-    else:
-        url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}[prov]
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+    url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}[prov]
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
     payload = {"model": model, "messages": to_openai(history), "stream": True, "tools": [
         {"type": "function", "function": {"name": n, "description": d, "parameters": schema(r, "object", "string")}}
         for n, d, r in specs_for(cfg)]}
@@ -814,18 +816,15 @@ def fetch_models(cfg, prov=None):
     prov = prov or cfg["provider"]
     key = api_key(cfg, prov)
     if prov == "google":
-        data = request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", {"x-goog-api-key": key})
+        data = request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+                       {"x-goog-api-key": key}, cfg=cfg)
         bad = ("tts", "image", "embedding", "veo", "lyria", "aqa")
         return sorted(m["name"].replace("models/", "") for m in data.get("models", [])
                       if "generateContent" in m.get("supportedGenerationMethods", []) and not any(b in m["name"] for b in bad))
     if prov == "groq":
-        data = request("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {key}"})
+        data = request("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {key}"}, cfg=cfg)
         return sorted(m["id"] for m in data["data"] if not any(x in m["id"] for x in ("whisper", "guard", "tts")))
-    if prov == "custom":
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
-        data = request(custom_endpoint(cfg) + "/models", headers)
-        return sorted(m["id"] for m in data.get("data", []))
-    data = request("https://openrouter.ai/api/v1/models", {})
+    data = request("https://openrouter.ai/api/v1/models", {}, cfg=cfg)
     return ["openrouter/free"] + sorted(m["id"] for m in data["data"] if m["id"].endswith(":free"))
 
 def model_size(model):
@@ -842,18 +841,35 @@ def model_size(model):
         return 20
     return None
 
-def smaller_model(cfg, prov, current, tried):
-    """Find an available model no larger than the current model."""
+FALLBACK_MODEL_ORDER = {
+    "google": ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite",
+               "gemini-2.0-flash-lite", "gemini-1.5-flash"),
+    "groq": ("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b",
+             "llama-3.1-8b-instant"),
+    "openrouter": ("openrouter/free", "qwen/qwen3-coder:free", "deepseek/deepseek-r1:free",
+                   "google/gemini-2.5-flash:free", "meta-llama/llama-3.3-70b-instruct:free"),
+}
+
+def fallback_model(cfg, prov, current, tried):
+    """Choose a capable, known-good alternative from the provider's available models."""
     try:
         models = fetch_models(cfg, prov)
     except ApiError as e:
         say(cfg, "dim", f"Could not check {prov} models for a fallback ({e}).")
         return None
-    current_size = model_size(current)
-    ceiling = current_size if current_size is not None else float("inf")
-    candidates = [(model_size(model), model) for model in models if model != current and (prov, model) not in tried]
-    candidates = [(size, model) for size, model in candidates if size is not None and size <= ceiling]
-    return min(candidates)[1] if candidates else None
+    available = {model for model in models if model != current and (prov, model) not in tried}
+    preferred = [model for model in FALLBACK_MODEL_ORDER[prov] if model in available]
+    if preferred:
+        return preferred[0]
+    candidates = [model for model in available if not any(
+        word in model.lower() for word in ("embedding", "whisper", "tts", "guard", "moderation"))]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda model: (
+        any(word in model.lower() for word in ("coder", "instruct", "versatile")),
+        model_size(model) or 0,
+        model.lower(),
+    ))
 
 # ---------- agent loop ----------
 def instructions():
@@ -890,9 +906,23 @@ def key_problem(e):
 class LiveReply:
     def __init__(self, cfg, model):
         self.cfg, self.model, self.started = cfg, model, False
+        self.attempt_text, self.previous_text, self.retrying = "", "", False
 
     def write(self, text):
         text = clean(text)
+        if not text:
+            return
+        self.attempt_text += text
+        if self.retrying:
+            if self.attempt_text.startswith(self.previous_text):
+                text = self.attempt_text[len(self.previous_text):]
+            elif self.previous_text.startswith(self.attempt_text):
+                text = ""
+            else:
+                print("\n" + paint(self.cfg, "dim", "Response restarted after reconnect."))
+                self.previous_text = ""
+                self.retrying = False
+                text = self.attempt_text
         if not text:
             return
         if not self.started:
@@ -900,20 +930,35 @@ class LiveReply:
             self.started = True
         print(paint(self.cfg, "agent", text), end="", flush=True)
 
+    def prepare_retry(self):
+        self.previous_text = self.attempt_text
+        self.attempt_text = ""
+        self.retrying = True
+
     def finish(self):
         if self.started:
             print()
 
 def ask_with_backup(cfg, prov, history, tried, tried_models):
-    """Try another key, then a smaller model or provider. Returns (reply, provider)."""
+    """Retry network interruptions, then try another key, model or provider."""
     while True:
         tried.add((prov, key_index(cfg, prov)))
         live = LiveReply(cfg, cfg["models"][prov])
+        delay = 1
         try:
             say(cfg, "tool", f"Thinking ({prov}, Ctrl+C stops)...")
-            reply = ask_model(cfg, prov, history, live.write)
-            live.finish()
-            return reply, prov
+            while True:
+                try:
+                    reply = ask_model(cfg, prov, history, live.write)
+                    live.finish()
+                    return reply, prov
+                except ApiError as e:
+                    if e.code not in (0, 408):
+                        raise
+                    live.finish()
+                    live.prepare_retry()
+                    wait_for_network(cfg, delay)
+                    delay = min(delay * 2, 30)
         except ApiError as e:
             live.finish()
             count, now = len(keys_for(cfg, prov)), key_index(cfg, prov)
@@ -926,16 +971,17 @@ def ask_with_backup(cfg, prov, history, tried, tried_models):
                 continue
             current = cfg["models"][prov]
             model_key = (prov, current)
-            if e.code in (400, 404, 413, 422, 429, 500, 502, 503, 504) and model_key not in tried_models:
+            if cfg["fallback"] and e.code in (400, 404, 413, 422, 429, 500, 502, 503, 504) \
+                    and model_key not in tried_models:
                 tried_models.add(model_key)
-                fallback = smaller_model(cfg, prov, current, tried_models)
+                fallback = fallback_model(cfg, prov, current, tried_models)
                 if fallback:
                     cfg["models"][prov] = fallback
                     save_config(cfg)
-                    say(cfg, "tool", f"{prov} model {current} failed ({e.code}). Switching to smaller model {fallback}.")
+                    say(cfg, "tool", f"{prov} model {current} failed ({e.code}). Switching to {fallback}.")
                     continue
             used = {p for p, _ in tried}
-            alt = next((p for p in PROVIDERS if p not in used and (p == "custom" or keys_for(cfg, p))), None)
+            alt = next((p for p in PROVIDERS if p not in used and keys_for(cfg, p)), None)
             if not (cfg["fallback"] and alt and (e.code in RETRYABLE or key_problem(e))):
                 raise
             say(cfg, "tool", f"{prov} unavailable ({e.code}). Continuing with {alt}.")
@@ -973,8 +1019,7 @@ def run_turn(cfg, history, text, images):
 # ---------- commands ----------
 HELP = {
     "/help": "show this list", "/status": "current settings", "/provider": "switch AI provider",
-    "/providers": "configure an Ollama or OpenAI-compatible server",
-    "/model": "pick a model (/model NAME sets it)", "/key": "add, switch or remove API keys", "/theme": "pick a colour theme",
+    "/model": "pick a model (/model NAME sets it)", "/theme": "pick a colour theme",
     "/anim": "animations on/off",
     "/websearch": "toggle web search and page reading",
     "/notify": "toggle desktop/mobile notifications",
@@ -982,7 +1027,7 @@ HELP = {
     "/cd": "browse and change folder", "/retry": "redo last question", "/undo": "forget last exchange",
     "/new": "clear the chat", "/save": "save chat (/save NAME)", "/load": "load a saved chat",
     "/copy": "copy last answer", "/rules": "add, view or remove agent rules", "/yolo": "auto-approve on/off",
-    "/fallback": "auto-switch provider on errors", "/exit": "quit",
+    "/fallback": "retry suitable models and providers on errors", "/exit": "quit",
 }
 
 def collect(cfg, title, action):
@@ -1101,13 +1146,11 @@ def command(cfg, name, arg, history, pending):
         print("Also: !ls runs a command yourself · @file attaches · Tab completes")
     elif name == "/status":
         p = cfg["provider"]
-        key_status = (f"{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}" if keys_for(cfg, p)
-                      else "not required" if p == "custom" else "missing")
+        key_status = f"{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}" if keys_for(cfg, p) else "missing"
         print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nKey      : {key_status}\n"
               f"Theme    : {cfg['theme']}\nFolder   : {os.getcwd()}\nMessages : {len(history)}\n"
               f"Auto-run : {cfg['yolo']}\nFallback : {cfg['fallback']}\nWeb search: {cfg['websearch']}\n"
-              f"Notifications: {cfg.get('notifications', True)}\n"
-                f"Custom URL: {cfg.get('custom_url', DEFAULTS['custom_url'])}")
+              f"Notifications: {cfg.get('notifications', True)}")
     elif name in ("/anim", "/fallback"):
         k = name[1:]
         cfg[k] = not cfg[k]
@@ -1127,18 +1170,19 @@ def command(cfg, name, arg, history, pending):
         cfg["notifications"] = value == "on" if value in ("on", "off") else not cfg.get("notifications", True)
         save_config(cfg)
         print(f"Notifications: {'on' if cfg['notifications'] else 'off'}")
-    elif name == "/providers":
-        configure_custom_provider(cfg)
-    elif name in ("/provider", "/theme"):
-        options = list(PROVIDERS if name == "/provider" else THEMES)
-        key = name[1:]
-        choice = arg if arg in options else menu(cfg, f"Choose {key}", options, cfg[key])
+    elif name == "/provider":
+        choice = arg.lower() if arg.lower() in PROVIDERS else menu(cfg, "Choose provider", PROVIDERS, cfg["provider"])
         if choice:
-            cfg[key] = choice   # chat history is kept across providers
+            cfg["provider"] = choice
             save_config(cfg)
-            say(cfg, "banner", f"{key} → {choice}")
-            if choice == "custom":
-                configure_custom_provider(cfg)
+            say(cfg, "banner", f"provider → {choice}")
+            manage_keys(cfg, choice)
+    elif name == "/theme":
+        choice = arg if arg in THEMES else menu(cfg, "Choose theme", THEMES, cfg["theme"])
+        if choice:
+            cfg["theme"] = choice
+            save_config(cfg)
+            say(cfg, "banner", f"theme → {choice}")
     elif name == "/model":
         prov = cfg["provider"]
         if not arg:
@@ -1149,8 +1193,6 @@ def command(cfg, name, arg, history, pending):
             cfg["models"][prov] = arg
             save_config(cfg)
             print(f"Model → {arg}")
-    elif name == "/key":
-        manage_keys(cfg, arg if arg in PROVIDERS else cfg["provider"])
     elif name == "/attach":
         if not arg:
             files = recent_files()
@@ -1233,11 +1275,11 @@ def suggestions(text):
         hits = [c for c in HELP if c[1:].startswith(key)]
         hits += [c for c in HELP if key in c[1:] and c not in hits]
         return 0, [(c, HELP[c]) for c in hits]
-    m = re.fullmatch(r"(/theme|/provider|/key|/load) +([\w-]*)", text)
+    m = re.fullmatch(r"(/theme|/provider|/load) +([\w-]*)", text)
     if m:
         if m[1] == "/theme":
             values = list(THEMES)
-        elif m[1] != "/load":
+        elif m[1] == "/provider":
             values = list(PROVIDERS)
         else:
             files = os.listdir(SESSION_DIR) if os.path.isdir(SESSION_DIR) else []
@@ -1457,11 +1499,12 @@ def banner(cfg):
         for row in block:
             face = row.rstrip()
             padding = " " * max(0, (columns - len(face) - 1) // 2)
-            print(paint(cfg, "banner", padding + face) + paint(cfg, "accent", "▐"))
+            print(paint(cfg, "banner", padding + face) + paint(cfg, "accent", "▐")
+                  + paint(cfg, "dim", "░"))
             if cfg["anim"]:
                 time.sleep(0.05)
         if block:
-            base = "▔" * len(block[-1].rstrip())
+            base = "▔" * (len(block[-1].rstrip()) + 2)
             centre("accent", " " + base, len(base) + 1)
         print()
     centre("accent", "by: @prple.io")
@@ -1508,7 +1551,7 @@ def main():
                 text, images = result
             else:
                 text, images = inline_mentions(line, pending), []
-            if not api_key(cfg, cfg["provider"]) and cfg["provider"] != "custom":
+            if not api_key(cfg, cfg["provider"]):
                 add_keys(cfg, cfg["provider"])
                 if not api_key(cfg, cfg["provider"]):
                     continue

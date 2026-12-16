@@ -8,36 +8,49 @@ import prpleai
 
 
 class FeatureTests(unittest.TestCase):
-    def test_custom_endpoint_normalizes_and_rejects_embedded_credentials(self):
-        cfg = {"custom_url": "http://localhost:11434"}
-        self.assertEqual(prpleai.custom_endpoint(cfg), "http://localhost:11434/v1")
-        cfg["custom_url"] = "https://user:secret@example.com/v1"
-        with self.assertRaises(ValueError):
-            prpleai.custom_endpoint(cfg)
+    def test_custom_provider_is_removed_and_legacy_settings_are_migrated(self):
+        cfg_file = mock.mock_open(read_data=(
+            '{"provider":"custom","custom_url":"http://localhost:11434/v1",'
+            '"models":{"custom":"llama3.2"},"keys":{"custom":["local-key"]}}'
+        ))
+        with mock.patch.object(prpleai, "migrate"), \
+                mock.patch.object(prpleai, "CONFIG_PATH", "/tmp/legacy-prpleai-config.json"), \
+                mock.patch("builtins.open", cfg_file):
+            cfg = prpleai.load_config()
+        self.assertEqual(prpleai.PROVIDERS, ("google", "groq", "openrouter"))
+        self.assertEqual(cfg["provider"], "google")
+        self.assertNotIn("custom", cfg["models"])
+        self.assertNotIn("custom", cfg["keys"])
+        self.assertNotIn("custom_url", cfg)
 
-    def test_custom_openai_stream_collects_text_and_tool_calls(self):
+    def test_provider_selection_opens_key_management_after_setting_provider(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
-        cfg.update(provider="custom", custom_url="http://localhost:11434/v1", websearch=False)
-        cfg["models"]["custom"] = "test-model"
-        events = [
-            {"choices": [{"delta": {"content": "Hello "}}]},
-            {"choices": [{"delta": {"content": "world", "tool_calls": [
-                {"index": 0, "id": "call_1", "function": {"name": "run_shell", "arguments": "{\"command\":"}}
-            ]}}]},
-            {"choices": [{"delta": {"tool_calls": [
-                {"index": 0, "function": {"arguments": "\"echo hi\"}"}}
-            ]}}]},
-        ]
-        emitted = []
-        with mock.patch.object(prpleai, "stream_events", return_value=iter(events)) as stream:
-            answer = prpleai.ask_model(cfg, "custom", [], emitted.append)
-        self.assertEqual(answer["content"], "Hello world")
-        self.assertEqual(answer["tool_calls"], [
-            {"id": "call_1", "name": "run_shell", "args": {"command": "echo hi"}}
-        ])
-        self.assertEqual("".join(emitted), "Hello world")
-        self.assertTrue(stream.call_args.args[0].endswith("/chat/completions"))
-        self.assertNotIn("Authorization", stream.call_args.args[1])
+        seen = []
+        with mock.patch.object(prpleai, "save_config"), \
+                mock.patch.object(prpleai, "manage_keys",
+                                  side_effect=lambda config, provider: seen.append((config["provider"], provider))):
+            prpleai.command(cfg, "/provider", "groq", [], [])
+        self.assertEqual(seen, [("groq", "groq")])
+
+    def test_fallback_prefers_capable_available_provider_model(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+        with mock.patch.object(prpleai, "fetch_models", return_value=models):
+            self.assertEqual(
+                prpleai.fallback_model(cfg, "google", "missing-model", set()),
+                "gemini-2.5-flash",
+            )
+
+    def test_disabling_fallback_does_not_change_models(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["fallback"] = False
+        cfg["keys"]["google"] = ["test-key"]
+        with mock.patch.object(prpleai, "ask_model", side_effect=prpleai.ApiError(400, "bad model")), \
+                mock.patch.object(prpleai, "fallback_model") as fallback, \
+                mock.patch.object(prpleai, "say"):
+            with self.assertRaises(prpleai.ApiError):
+                prpleai.ask_with_backup(cfg, "google", [], set(), set())
+        fallback.assert_not_called()
 
     def test_google_stream_emits_text_as_chunks_arrive(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
@@ -51,6 +64,38 @@ class FeatureTests(unittest.TestCase):
             answer = prpleai.ask_model(cfg, "google", [], emitted.append)
         self.assertEqual(answer["content"], "first second")
         self.assertEqual(emitted, ["first", " second"])
+
+    def test_network_error_retries_same_model_step_after_waiting(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["keys"]["google"] = ["test-key"]
+        reply = {"role": "assistant", "content": "resumed", "tool_calls": []}
+        history = [{"role": "user", "content": "continue this", "images": []}]
+        tried, tried_models = set(), set()
+        with mock.patch.object(prpleai, "ask_model", side_effect=[prpleai.ApiError(0, "offline"), reply]) as ask, \
+                mock.patch.object(prpleai, "wait_for_network") as wait, \
+                mock.patch.object(prpleai, "say"):
+            result, provider = prpleai.ask_with_backup(cfg, "google", history, tried, tried_models)
+        self.assertEqual((result, provider), (reply, "google"))
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(ask.call_args_list[0].args[:3], ask.call_args_list[1].args[:3])
+        wait.assert_called_once_with(cfg, 1)
+
+    def test_network_wait_displays_reconnection_message(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        output = io.StringIO()
+        with mock.patch.object(prpleai.sys, "stdout", output), mock.patch.object(prpleai.time, "sleep"):
+            prpleai.wait_for_network(cfg, 0)
+        self.assertIn("Waiting for the network", output.getvalue())
+
+    def test_model_list_request_retries_network_failure(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"ok":true}'
+        with mock.patch.object(prpleai.urllib.request, "urlopen",
+                               side_effect=[OSError("offline"), response]), \
+                mock.patch.object(prpleai, "wait_for_network") as wait:
+            self.assertEqual(prpleai.request("https://example.com/models", {}, cfg=cfg), {"ok": True})
+        wait.assert_called_once_with(cfg, 1)
 
     def test_web_access_needs_enablement_but_skips_approval_when_enabled(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
@@ -126,6 +171,7 @@ class FeatureTests(unittest.TestCase):
             prpleai.banner(cfg)
         self.assertIn("▐", output.getvalue())
         self.assertIn("▔", output.getvalue())
+        self.assertIn("░", output.getvalue())
 
     def test_additional_themes_are_available(self):
         self.assertTrue({"synthwave", "neon", "arctic"}.issubset(prpleai.THEMES))

@@ -11,14 +11,14 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, mac
 
 ## Features
 
-- Interactive terminal coding agent with Gemini, Groq, OpenRouter, Ollama, and OpenAI-compatible server support.
-- Streams AI responses as they arrive, using the active terminal theme and a dimensional Prple AI logo.
+- Interactive terminal coding agent with Google Gemini, Groq, and OpenRouter.
+- Streams AI responses as they arrive, using the active terminal theme and a 3D Prple AI logo.
 - Can run shell commands and create or update text files, asking for permission before actions.
 - Sends desktop/mobile notifications when tasks finish, errors occur, or an action needs approval; notification support uses available system tools.
 - Attach source files, text files, and images to a request with `/attach PATH` or `@PATH`.
-- Switch providers and models, manage API keys, and customize terminal themes, including cyberpunk-inspired palettes.
+- Switch providers and models, manage API keys immediately after selecting a provider, and customize terminal themes, including cyberpunk-inspired palettes.
 - Save and resume conversations; add persistent agent rules.
-- Optional provider fallback and command-approval mode. `/yolo` controls file and shell approvals; enabling `/websearch` independently allows automatic web access.
+- Automatic model/provider fallback and network reconnection retries; `/yolo` controls file and shell approvals, while `/websearch` independently allows automatic web access.
 
 ## Installation in Termux
 
@@ -71,7 +71,7 @@ Launch the agent:
 prpleai
 ```
 
-On first use, enter `/key` and add a key for the selected provider. Keys are entered through a masked prompt and stored in `~/.prpleai_config.json`. Alternatively, set the provider's environment variable before launching:
+On first use, enter `/provider`, select a provider, then add its API key in the provider's key menu. Keys are entered through a masked prompt and stored in `~/.prpleai_config.json`. Alternatively, set the provider's environment variable before launching:
 
 ```bash
 export GEMINI_API_KEY="your-gemini-api-key"
@@ -79,9 +79,9 @@ export GEMINI_API_KEY="your-gemini-api-key"
 # or export OPENROUTER_API_KEY="your-openrouter-api-key"
 ```
 
-The supported variables are `GEMINI_API_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY`. API keys entered with `/key` are masked with asterisks and stored in `~/.prpleai_config.json`; treat the config file and environment variables as secrets. Your prompts and attached files are sent to the provider you choose; with `/fallback` enabled, another configured provider may receive them if the current provider fails.
+The supported variables are `GEMINI_API_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY`. API keys entered after selecting a provider are masked with asterisks and stored in `~/.prpleai_config.json`; treat the config file and environment variables as secrets. Your prompts and attached files are sent to the provider you choose; with `/fallback` enabled, another configured provider may receive them if the current provider fails.
 
-Choose `custom` with `/provider` or use `/providers` to configure an OpenAI-compatible API base URL and model. The default URL is `http://localhost:11434/v1` for Ollama; an API key is optional for local servers and can be added with `/key custom`.
+If an AI, model-list, or web request loses its network connection or times out, Prple AI displays a waiting animation and retries that same step with increasing delays until it can continue or you press Ctrl+C.
 
 Enable `/websearch` to allow the AI to search DuckDuckGo and read public web pages automatically without per-request approval. Web access is off by default.
 
@@ -97,10 +97,8 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | --- | --- |
 | `/help` | Show commands |
 | `/status` | Show current settings |
-| `/provider [google\|groq\|openrouter\|custom]` | Switch provider |
-| `/providers` | Configure a custom Ollama or OpenAI-compatible server URL |
+| `/provider [google\|groq\|openrouter]` | Select a provider, then manage its API keys |
 | `/model [NAME]` | Pick a model or set its name |
-| `/key [google\|groq\|openrouter\|custom]` | Add, switch, or remove provider API keys; input is masked with `*` |
 | `/theme [NAME]` | Pick a terminal color theme |
 | `/anim` | Toggle animations |
 | `/websearch` | Toggle automatic web search and page reading |
@@ -116,7 +114,7 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | `/copy` | Copy the last answer when a clipboard tool is available |
 | `/rules [TEXT]` | Add, view, remove, or replace agent rules |
 | `/yolo` | Toggle automatic approval; when enabled, all actions are allowed |
-| `/fallback` | Toggle automatic provider fallback |
+| `/fallback` | Toggle capable-model and provider fallback |
 | `/exit` | Quit |
 
 Other supported input:
@@ -136,4 +134,3 @@ Review shell commands before allowing them. The agent can run commands and modif
 | Google Gemini (`google`) | `GEMINI_API_KEY` |
 | Groq (`groq`) | `GROQ_API_KEY` |
 | OpenRouter (`openrouter`) | `OPENROUTER_API_KEY` |
-| Ollama or OpenAI-compatible (`custom`) | Optional; configure with `/providers` |
