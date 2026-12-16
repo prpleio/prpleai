@@ -7,9 +7,7 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, mac
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
 [![GitHub repository](https://img.shields.io/badge/GitHub-prpleio%2Fprpleai-181717?logo=github)](https://github.com/prpleio/prpleai)
 
-![Prple AI Terminal Demo](assets/demo.png)
-
-> Screenshot placeholder: replace `assets/demo.png` with an actual terminal screenshot or GIF.
+![Prple AI terminal demo](assets/demo.svg)
 
 ## Features
 
