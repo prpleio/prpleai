@@ -17,8 +17,8 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, mac
 - Sends desktop/mobile notifications when tasks finish, errors occur, or an action needs approval; notification support uses available system tools.
 - Attach source files, text files, and images to a request with `/attach PATH` or `@PATH`.
 - Switch providers and models, manage API keys immediately after selecting a provider, and customize terminal themes, including cyberpunk-inspired palettes.
-- Automatically save conversations; use `/history` to continue or delete previous chats, and add persistent agent rules.
-- Automatic model/provider fallback and network reconnection retries; `/yolo` controls file and shell approvals, while `/websearch` independently allows automatic web access.
+- Automatically save conversations with concise purpose-based titles; use `/history` to continue or delete previous chats, and add persistent agent rules.
+- Automatic model/provider fallback, network reconnection retries, and increasing-delay retries when a model is temporarily overloaded; `/yolo` controls file and shell approvals, while `/websearch` independently allows automatic web access.
 
 ## Installation in Termux
 
@@ -81,6 +81,8 @@ export GEMINI_API_KEY="your-gemini-api-key"
 
 The supported variables are `GEMINI_API_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY`. API keys entered after selecting a provider are masked with asterisks and stored in `~/.prpleai_config.json`; treat the config file and environment variables as secrets. Your prompts and attached files are sent to the provider you choose; with `/fallback` enabled, another configured provider may receive them if the current provider fails.
 
+For Google Gemini, use `/continue with Google` or choose **Continue with Google** in the Google provider's key menu. This opens Google AI Studio so you can sign in and create a Gemini API key; paste that key into Prple AI's masked prompt. Gemini API requests use the API key, not your Google account password or browser session.
+
 If an AI, model-list, or web request loses its network connection or times out, Prple AI displays a waiting animation and retries that same step with increasing delays until it can continue or you press Ctrl+C.
 
 Enable `/websearch` to allow the AI to search DuckDuckGo and read public web pages automatically without per-request approval. Web access is off by default.
@@ -98,6 +100,7 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | `/help` | Show commands |
 | `/status` | Show current settings |
 | `/provider [google\|groq\|openrouter]` | Select a provider, then manage its API keys |
+| `/continue with Google` | Open Google AI Studio to sign in and set up a Gemini API key |
 | `/model [NAME]` | Pick a model or set its name |
 | `/theme [NAME]` | Pick a terminal color theme |
 | `/anim` | Toggle animations |
