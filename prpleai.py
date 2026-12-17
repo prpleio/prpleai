@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prple AI: a terminal AI agent for Termux / Linux / macOS / Windows."""
 import base64, codecs, difflib, getpass, html.parser, ipaddress, json, mimetypes, os, random, re, shlex, shutil, signal
-import subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request, webbrowser
 
 try:
     import readline
@@ -12,7 +12,7 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
@@ -170,12 +170,15 @@ def manage_keys(cfg, prov):
         keys = cfg["keys"][prov]
         names = [key_name(i, k) for i, k in enumerate(keys)]
         current = names[key_index(cfg, prov)] if names else None
-        options = names + ["+ Add keys"] + (["- Remove a key"] if names else [])
+        options = names + ["+ Add keys"] + (["Continue with Google"] if prov == "google" else []) \
+            + (["- Remove a key"] if names else [])
         choice = menu(cfg, f"{prov} keys (* = in use, q = done)", options, current)
         if choice is None:
             return
         if choice == "+ Add keys":
             add_keys(cfg, prov)
+        elif choice == "Continue with Google":
+            continue_with_google(cfg)
         elif choice == "- Remove a key":
             gone = menu(cfg, "Remove which key?", names)
             if gone:
@@ -188,6 +191,13 @@ def manage_keys(cfg, prov):
             cfg["active"][prov] = names.index(choice)
             save_config(cfg)
             return print(f"Now using {choice}")
+
+def continue_with_google(cfg):
+    url = "https://aistudio.google.com/apikey"
+    print("Sign in with Google and create a Gemini API key in AI Studio.")
+    if not webbrowser.open(url, new=2):
+        print(f"Open this URL in your browser: {url}")
+    add_keys(cfg, "google")
 
 def paint(cfg, role, text):
     return THEMES.get(cfg["theme"], THEMES["purple"])[role] + text + "\033[0m"
@@ -915,10 +925,16 @@ def read_session(session_id):
         updated_at = data.get("updated_at", os.path.getmtime(session_path(session_id)))
     if not isinstance(messages, list):
         raise ValueError(f"Chat history entry {session_id!r} has an invalid format.")
-    title = next((re.sub(r"\s+", " ", str(m.get("content", ""))).strip()
-                  for m in messages if m.get("role") == "user" and m.get("content")), "New chat")
-    title = title[:72] + ("…" if len(title) > 72 else "")
+    title = (data.get("title") if isinstance(data, dict) else None) or session_title(messages)
     return {"id": session_id, "title": title, "updated_at": updated_at, "messages": messages}
+
+def session_title(messages):
+    prompt = next((str(m.get("content", "")) for m in messages
+                   if m.get("role") == "user" and m.get("content")), "")
+    purpose = re.sub(r"\s+", " ", prompt).strip()
+    if purpose:
+        purpose = re.split(r"(?<=[.!?])\s+", purpose, maxsplit=1)[0]
+    return purpose[:72] + ("…" if len(purpose) > 72 else "") if purpose else "New chat"
 
 def list_sessions():
     if not os.path.isdir(SESSION_DIR):
@@ -950,7 +966,8 @@ def save_session(history):
     updated_at = time.time()
     path = session_path(session_id)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"id": session_id, "updated_at": updated_at, "messages": history}, f)
+        json.dump({"id": session_id, "title": session_title(history),
+                   "updated_at": updated_at, "messages": history}, f)
     set_active_session(session_id)
 
 def persist_active_session(history):
@@ -1029,7 +1046,7 @@ def ask_with_backup(cfg, prov, history, tried, tried_models):
                     live.finish()
                     return reply, prov
                 except ApiError as e:
-                    if e.code not in (0, 408):
+                    if e.code not in (0, 408, 503):
                         raise
                     live.finish()
                     live.prepare_retry()
@@ -1095,6 +1112,7 @@ def run_turn(cfg, history, text, images):
 # ---------- commands ----------
 HELP = {
     "/help": "show this list", "/status": "current settings", "/provider": "switch AI provider",
+    "/continue": "sign in with Google to set up Gemini",
     "/model": "pick a model (/model NAME sets it)", "/theme": "pick a colour theme",
     "/anim": "animations on/off",
     "/websearch": "toggle web search and page reading",
@@ -1247,12 +1265,18 @@ def command(cfg, name, arg, history, pending):
         save_config(cfg)
         print(f"Notifications: {'on' if cfg['notifications'] else 'off'}")
     elif name == "/provider":
-        choice = arg.lower() if arg.lower() in PROVIDERS else menu(cfg, "Choose provider", PROVIDERS, cfg["provider"])
+        choice = "google" if arg.lower() in ("continue with google", "google login", "google sign-in") \
+            else arg.lower() if arg.lower() in PROVIDERS else menu(cfg, "Choose provider", PROVIDERS, cfg["provider"])
         if choice:
             cfg["provider"] = choice
             save_config(cfg)
             say(cfg, "banner", f"provider → {choice}")
             manage_keys(cfg, choice)
+    elif name == "/continue" and arg.lower() in ("with google", "google"):
+        cfg["provider"] = "google"
+        save_config(cfg)
+        say(cfg, "banner", "provider → google")
+        continue_with_google(cfg)
     elif name == "/theme":
         choice = arg if arg in THEMES else menu(cfg, "Choose theme", THEMES, cfg["theme"])
         if choice:
@@ -1603,6 +1627,7 @@ def banner(cfg):
         say(cfg, role, " " * max(0, (columns - (size or len(text))) // 2) + text)
 
     print()
+    centre("banner", "Prple AI")
     for block in logo(columns):
         for row in block:
             face = row.rstrip()

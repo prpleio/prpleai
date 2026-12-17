@@ -35,6 +35,25 @@ class FeatureTests(unittest.TestCase):
             prpleai.command(cfg, "/provider", "groq", [], [])
         self.assertEqual(seen, [("groq", "groq")])
 
+    def test_continue_with_google_opens_ai_studio_and_adds_a_gemini_key(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        with mock.patch.object(prpleai, "save_config"), \
+                mock.patch.object(prpleai.webbrowser, "open", return_value=True) as open_browser, \
+                mock.patch.object(prpleai, "add_keys") as add_keys, \
+                contextlib.redirect_stdout(io.StringIO()):
+            prpleai.command(cfg, "/continue", "with Google", [], [])
+        self.assertEqual(cfg["provider"], "google")
+        open_browser.assert_called_once_with("https://aistudio.google.com/apikey", new=2)
+        add_keys.assert_called_once_with(cfg, "google")
+
+    def test_google_key_menu_offers_browser_sign_in(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        with mock.patch.object(prpleai, "menu", side_effect=["Continue with Google", None]) as menu, \
+                mock.patch.object(prpleai, "continue_with_google") as continue_google:
+            prpleai.manage_keys(cfg, "google")
+        self.assertIn("Continue with Google", menu.call_args_list[0].args[2])
+        continue_google.assert_called_once_with(cfg)
+
     def test_fallback_prefers_capable_available_provider_model(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
         models = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
@@ -82,6 +101,19 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(ask.call_count, 2)
         self.assertEqual(ask.call_args_list[0].args[:3], ask.call_args_list[1].args[:3])
         wait.assert_called_once_with(cfg, 1)
+
+    def test_service_unavailable_retries_with_increasing_delays(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["keys"]["google"] = ["test-key"]
+        reply = {"role": "assistant", "content": "ready", "tool_calls": []}
+        with mock.patch.object(prpleai, "ask_model",
+                               side_effect=[prpleai.ApiError(503, "busy"),
+                                            prpleai.ApiError(503, "busy"), reply]), \
+                mock.patch.object(prpleai, "wait_for_network") as wait, \
+                mock.patch.object(prpleai, "say"):
+            result, provider = prpleai.ask_with_backup(cfg, "google", [], set(), set())
+        self.assertEqual((result, provider), (reply, "google"))
+        self.assertEqual([call.args[1] for call in wait.call_args_list], [1, 2])
 
     def test_network_wait_displays_reconnection_message(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
@@ -175,6 +207,7 @@ class FeatureTests(unittest.TestCase):
         self.assertIn("▐", output.getvalue())
         self.assertIn("▔", output.getvalue())
         self.assertIn("░", output.getvalue())
+        self.assertIn("Prple AI", output.getvalue())
 
     def test_every_logo_glyph_has_its_own_extrusion(self):
         for letter in "PRLEAI":
@@ -193,6 +226,14 @@ class FeatureTests(unittest.TestCase):
             self.assertEqual(prpleai.load_active_session(), messages)
             self.assertEqual(prpleai.list_sessions()[0]["id"], session_id)
             self.assertTrue(os.path.isfile(os.path.join(directory, ".active")))
+
+    def test_chat_history_saves_a_concise_purpose_title(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(prpleai, "SESSION_DIR", directory), \
+                mock.patch.object(prpleai, "ACTIVE_SESSION_ID", None):
+            messages = [{"role": "user", "content": "Fix the login flow. Also update the docs."}]
+            prpleai.save_session(messages)
+            self.assertEqual(prpleai.list_sessions()[0]["title"], "Fix the login flow.")
 
     def test_history_continues_legacy_saved_chats(self):
         with tempfile.TemporaryDirectory() as directory, \
