@@ -12,14 +12,19 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.0.7"
+__version__ = "1.1.0"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
 SESSION_DIR = os.path.join(HOME, ".prpleai_sessions")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RETRYABLE = {0, 408, 429, 500, 502, 503, 504}   # 0 = network error
-PROVIDERS = ("google", "groq", "openrouter")
+PROVIDERS = ("google", "groq", "openrouter", "claude", "chatgpt")
+ACCOUNT_CLIS = {"claude": "claude", "chatgpt": "codex"}
+ACCOUNT_LOGIN_LABELS = {
+    "claude": "Sign in with Claude Code",
+    "chatgpt": "Sign in with ChatGPT (Codex)",
+}
 MAX_STEPS, MAX_OUTPUT, MAX_HISTORY = 25, 6000, 400_000
 
 DEFAULT_INSTRUCTIONS = """\
@@ -60,7 +65,8 @@ THEMES = {
 DEFAULTS = {
     "provider": "google", "theme": "purple", "anim": True, "websearch": False, "notifications": True,
     "fallback": True, "timeout": 180, "yolo": False,
-    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b", "openrouter": "openrouter/free"},
+    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b",
+               "openrouter": "openrouter/free", "claude": "default", "chatgpt": "default"},
     "keys": {p: [] for p in PROVIDERS}, "active": {p: 0 for p in PROVIDERS},
 }
 ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
@@ -108,6 +114,8 @@ def save_config(cfg):
     os.chmod(CONFIG_PATH, 0o600)
 
 def keys_for(cfg, prov):
+    if prov in ACCOUNT_CLIS:
+        return []
     env = os.environ.get(ENV_KEYS.get(prov, ""), "")
     return cfg["keys"].get(prov) or ([env] if env else [])
 
@@ -166,6 +174,11 @@ def add_keys(cfg, prov):
         print(f"Saved. {prov} now has {len(cfg['keys'][prov])} key(s).")
 
 def manage_keys(cfg, prov):
+    if prov in ACCOUNT_CLIS:
+        choice = menu(cfg, f"{prov} account", [ACCOUNT_LOGIN_LABELS[prov]])
+        if choice:
+            authorize_account(cfg, prov)
+        return
     while True:
         keys = cfg["keys"][prov]
         names = [key_name(i, k) for i, k in enumerate(keys)]
@@ -198,6 +211,68 @@ def continue_with_google(cfg):
     if not webbrowser.open(url, new=2):
         print(f"Open this URL in your browser: {url}")
     add_keys(cfg, "google")
+
+def authorize_account(cfg, prov):
+    executable = shutil.which(ACCOUNT_CLIS[prov])
+    if not executable:
+        say(cfg, "error", f"{ACCOUNT_CLIS[prov]} CLI is not installed. Install it and sign in with /provider.")
+        return
+    if prov == "claude":
+        print("Claude Code will open. Run /login, complete sign-in, then /exit to return to Prple AI.")
+        args = [executable]
+    else:
+        print("Codex will open its official ChatGPT account sign-in flow.")
+        args = [executable, "login"]
+    result = subprocess.run(args, check=False)
+    if result.returncode:
+        say(cfg, "error", f"{ACCOUNT_CLIS[prov]} sign-in exited with status {result.returncode}.")
+    else:
+        print(f"{ACCOUNT_CLIS[prov]} sign-in command finished; account state is managed by that CLI.")
+
+def account_prompt(history):
+    if any(m.get("images") for m in history if m["role"] == "user"):
+        raise ApiError(400, "Image attachments are not supported by the account CLI providers yet.")
+    turns = []
+    for message in history:
+        if message["role"] == "user":
+            turns.append(f"User:\n{message['content']}")
+        elif message["role"] == "assistant":
+            turns.append(f"Assistant:\n{message['content'] or '(no text)'}")
+        else:
+            turns.append(f"Tool result ({message.get('name', 'tool')}):\n{message['content']}")
+    context = "\n\n".join(turns)
+    if len(context) > 12000:
+        context = "[Earlier conversation omitted.]\n\n" + context[-12000:]
+    return f"{instructions()}\n\nContinue this conversation and complete the latest request:\n\n{context}"
+
+def ask_account_cli(cfg, prov, history, on_text=None):
+    executable = shutil.which(ACCOUNT_CLIS[prov])
+    if not executable:
+        raise ApiError(404, f"{ACCOUNT_CLIS[prov]} CLI is not installed. Install it and sign in through /provider.")
+    model = cfg["models"][prov]
+    prompt = account_prompt(history)
+    if prov == "claude":
+        args = [executable, "-p", "--permission-mode", "default"]
+    else:
+        args = [executable, "exec", "--sandbox", "workspace-write",
+                "--ask-for-approval", "on-request"]
+    if model != "default":
+        args.extend(["--model", model])
+    args.append(prompt)
+    try:
+        result = subprocess.run(args, stdout=subprocess.PIPE, text=True, timeout=cfg["timeout"], check=False)
+    except subprocess.TimeoutExpired as e:
+        raise ApiError(408, f"{ACCOUNT_CLIS[prov]} timed out; increase the CLI timeout or retry.") from e
+    except OSError as e:
+        raise ApiError(500, f"could not start {ACCOUNT_CLIS[prov]}: {e}") from e
+    if result.returncode:
+        raise ApiError(500, f"{ACCOUNT_CLIS[prov]} exited with status {result.returncode}; check its sign-in and permissions.")
+    answer = result.stdout.strip()
+    if not answer:
+        raise ApiError(502, f"{ACCOUNT_CLIS[prov]} returned no final response.")
+    if on_text:
+        on_text(answer)
+    return {"role": "assistant", "content": answer, "tool_calls": []}
 
 def paint(cfg, role, text):
     return THEMES.get(cfg["theme"], THEMES["purple"])[role] + text + "\033[0m"
@@ -762,6 +837,8 @@ def to_openai(history):
     return out
 
 def ask_model(cfg, prov, history, on_text=None):
+    if prov in ACCOUNT_CLIS:
+        return ask_account_cli(cfg, prov, history, on_text)
     model, key = cfg["models"][prov], api_key(cfg, prov)
     if not key:
         raise ApiError(401, f"missing {prov} key, select the provider with /provider")
@@ -824,6 +901,8 @@ def ask_model(cfg, prov, history, on_text=None):
 
 def fetch_models(cfg, prov=None):
     prov = prov or cfg["provider"]
+    if prov in ACCOUNT_CLIS:
+        return [cfg["models"][prov]]
     key = api_key(cfg, prov)
     if prov == "google":
         data = request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
@@ -858,6 +937,8 @@ FALLBACK_MODEL_ORDER = {
              "llama-3.1-8b-instant"),
     "openrouter": ("openrouter/free", "qwen/qwen3-coder:free", "deepseek/deepseek-r1:free",
                    "google/gemini-2.5-flash:free", "meta-llama/llama-3.3-70b-instruct:free"),
+    "claude": ("default",),
+    "chatgpt": ("default",),
 }
 
 def fallback_model(cfg, prov, current, tried):
@@ -1112,7 +1193,7 @@ def run_turn(cfg, history, text, images):
 # ---------- commands ----------
 HELP = {
     "/help": "show this list", "/status": "current settings", "/provider": "switch AI provider",
-    "/continue": "sign in with Google to set up Gemini",
+    "/continue": "sign in with Google, Claude Code, or ChatGPT Codex",
     "/model": "pick a model (/model NAME sets it)", "/theme": "pick a colour theme",
     "/anim": "animations on/off",
     "/websearch": "toggle web search and page reading",
@@ -1240,8 +1321,9 @@ def command(cfg, name, arg, history, pending):
         print("Also: !ls runs a command yourself · @file attaches · Tab completes")
     elif name == "/status":
         p = cfg["provider"]
-        key_status = f"{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}" if keys_for(cfg, p) else "missing"
-        print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nKey      : {key_status}\n"
+        credential = (f"account CLI ({ACCOUNT_CLIS[p]})" if p in ACCOUNT_CLIS else
+                      f"{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}" if keys_for(cfg, p) else "missing")
+        print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nCredential: {credential}\n"
               f"Theme    : {cfg['theme']}\nFolder   : {os.getcwd()}\nMessages : {len(history)}\n"
               f"Auto-run : {cfg['yolo']}\nFallback : {cfg['fallback']}\nWeb search: {cfg['websearch']}\n"
               f"Notifications: {cfg.get('notifications', True)}")
@@ -1272,11 +1354,17 @@ def command(cfg, name, arg, history, pending):
             save_config(cfg)
             say(cfg, "banner", f"provider → {choice}")
             manage_keys(cfg, choice)
-    elif name == "/continue" and arg.lower() in ("with google", "google"):
-        cfg["provider"] = "google"
+    elif name == "/continue" and arg.lower() in (
+            "with google", "google", "with claude", "claude", "with chatgpt", "chatgpt"):
+        provider = ("google" if "google" in arg.lower() else
+                    "claude" if "claude" in arg.lower() else "chatgpt")
+        cfg["provider"] = provider
         save_config(cfg)
-        say(cfg, "banner", "provider → google")
-        continue_with_google(cfg)
+        say(cfg, "banner", f"provider → {provider}")
+        if provider == "google":
+            continue_with_google(cfg)
+        else:
+            authorize_account(cfg, provider)
     elif name == "/theme":
         choice = arg if arg in THEMES else menu(cfg, "Choose theme", THEMES, cfg["theme"])
         if choice:
@@ -1565,61 +1653,6 @@ def read_prompt(cfg, pending):
         return edit_line(cfg)
     return input("╰─❯ ")
 
-BIG = {   # 5-row block letters
-    "P": ("████ ", "█   █", "████ ", "█    ", "█    "),
-    "R": ("████ ", "█   █", "████ ", "█  █ ", "█   █"),
-    "L": ("█    ", "█    ", "█    ", "█    ", "█████"),
-    "E": ("█████", "█    ", "████ ", "█    ", "█████"),
-    "A": (" ███ ", "█   █", "█████", "█   █", "█   █"),
-    "I": ("███", " █ ", " █ ", " █ ", "███"),
-}
-SMALL = {   # for narrow screens
-    "P": ("███", "█ █", "███", "█  ", "█  "),
-    "R": ("██ ", "█ █", "██ ", "█ █", "█ █"),
-    "L": ("█  ", "█  ", "█  ", "█  ", "███"),
-    "E": ("███", "█  ", "██ ", "█  ", "███"),
-    "A": (" █ ", "█ █", "███", "█ █", "█ █"),
-    "I": ("███", " █ ", " █ ", " █ ", "███"),
-}
-
-def logo_word(font, text, scale=1):
-    """Render a block-letter word with a separate diagonal extrusion for every glyph."""
-    face, depth = set(), set()
-    cursor = 0
-    for ch in text:
-        glyph = font[ch]
-        for y, row in enumerate(glyph):
-            for x, pixel in enumerate(row):
-                if pixel == " ":
-                    continue
-                for dy in range(scale):
-                    for dx in range(scale):
-                        point = (cursor + x * scale + dx, y * scale + dy)
-                        face.add(point)
-                        for offset in range(1, scale + 1):
-                            depth.add((point[0] + offset, point[1] + offset))
-        cursor += (len(glyph[0]) + 1) * scale
-    width = max((x for x, _ in face | depth), default=-1) + 1
-    height = max((y for _, y in face | depth), default=-1) + 1
-    return ["".join("█" if (x, y) in face else "▓" if (x, y) in depth else " "
-                    for x in range(width)) for y in range(height)]
-
-def logo(columns):
-    """Pick the largest logo that fits the screen."""
-    for scale in (2, 1):
-        left, right = logo_word(BIG, "PRPLE", scale), logo_word(BIG, "AI", scale)
-        width = len(left[0]) + 3 * scale + len(right[0])
-        if columns >= width + 1:
-            height = max(len(left), len(right))
-            left = [" " * (height - len(left)) + row for row in left]
-            right = [" " * (height - len(right)) + row for row in right]
-            return [[a + " " * (3 * scale) + b for a, b in zip(left, right)]]
-    for font in (BIG, SMALL):             # phones: PRPLE above AI
-        rows = logo_word(font, "PRPLE")
-        if columns >= len(rows[0]) + 1:
-            return [rows, logo_word(font, "AI")]
-    return [["PRPLE AI"]]
-
 def banner(cfg):
     columns = shutil.get_terminal_size((80, 24)).columns
 
@@ -1627,18 +1660,30 @@ def banner(cfg):
         say(cfg, role, " " * max(0, (columns - (size or len(text))) // 2) + text)
 
     print()
-    centre("banner", "Prple AI")
-    for block in logo(columns):
-        for row in block:
-            face = row.rstrip()
-            padding = " " * max(0, (columns - len(face) - 1) // 2)
-            print(paint(cfg, "banner", padding + face) + paint(cfg, "accent", "▐")
-                  + paint(cfg, "dim", "░"))
-            if cfg["anim"]:
-                time.sleep(0.05)
-        if block:
-            base = "▔" * (len(block[-1].rstrip()) + 2)
-            centre("accent", " " + base, len(base) + 1)
+    if cfg["anim"] and sys.stdout.isatty():
+        height, frame_width = 5, 18
+        path = ([(0, x) for x in range(frame_width)]
+                + [(y, frame_width - 1) for y in range(1, height - 1)]
+                + [(height - 1, x) for x in range(frame_width - 1, -1, -1)]
+                + [(y, 0) for y in range(height - 2, 0, -1)])
+        for frame in range(len(path)):
+            art = [[" " for _ in range(frame_width)] for _ in range(height)]
+            for y, x in path:
+                art[y][x] = "·"
+            y, x = path[frame % len(path)]
+            art[y][x] = "✦"
+            name = "Prple AI"
+            start = (frame_width - len(name)) // 2
+            art[height // 2][start:start + len(name)] = name
+            if frame:
+                print(f"\033[{height}A", end="")
+            for row in art:
+                print(" " * max(0, (columns - frame_width) // 2)
+                      + paint(cfg, "accent", "".join(row)))
+            time.sleep(0.06)
+        print()
+    else:
+        centre("banner", "Prple AI")
         print()
     centre("accent", "by: @prple.io")
     print()
@@ -1685,7 +1730,10 @@ def main():
                 text, images = result
             else:
                 text, images = inline_mentions(line, pending), []
-            if not api_key(cfg, cfg["provider"]):
+            if cfg["provider"] in ACCOUNT_CLIS and not shutil.which(ACCOUNT_CLIS[cfg["provider"]]):
+                say(cfg, "error", f"{ACCOUNT_CLIS[cfg['provider']]} CLI is not installed. Install it to use {cfg['provider']}.")
+                continue
+            if cfg["provider"] not in ACCOUNT_CLIS and not api_key(cfg, cfg["provider"]):
                 add_keys(cfg, cfg["provider"])
                 if not api_key(cfg, cfg["provider"]):
                     continue

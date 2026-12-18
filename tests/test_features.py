@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -20,7 +21,7 @@ class FeatureTests(unittest.TestCase):
                 mock.patch.object(prpleai, "CONFIG_PATH", "/tmp/legacy-prpleai-config.json"), \
                 mock.patch("builtins.open", cfg_file):
             cfg = prpleai.load_config()
-        self.assertEqual(prpleai.PROVIDERS, ("google", "groq", "openrouter"))
+        self.assertEqual(prpleai.PROVIDERS, ("google", "groq", "openrouter", "claude", "chatgpt"))
         self.assertEqual(cfg["provider"], "google")
         self.assertNotIn("custom", cfg["models"])
         self.assertNotIn("custom", cfg["keys"])
@@ -53,6 +54,57 @@ class FeatureTests(unittest.TestCase):
             prpleai.manage_keys(cfg, "google")
         self.assertIn("Continue with Google", menu.call_args_list[0].args[2])
         continue_google.assert_called_once_with(cfg)
+
+    def test_account_providers_do_not_request_or_store_api_keys(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        for provider in ("claude", "chatgpt"):
+            with self.subTest(provider=provider):
+                self.assertEqual(prpleai.keys_for(cfg, provider), [])
+                self.assertEqual(prpleai.api_key(cfg, provider), "")
+                self.assertEqual(prpleai.fetch_models(cfg, provider), ["default"])
+
+    def test_chatgpt_uses_codex_with_workspace_scoped_permissions(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        history = [{"role": "user", "content": "Update the README"}]
+        completed = subprocess.CompletedProcess([], 0, "Updated the README.")
+        with mock.patch.object(prpleai.shutil, "which", return_value="/usr/bin/codex"), \
+                mock.patch.object(prpleai.subprocess, "run", return_value=completed) as run:
+            answer = prpleai.ask_model(cfg, "chatgpt", history)
+        self.assertEqual(answer["content"], "Updated the README.")
+        args = run.call_args.args[0]
+        self.assertEqual(args[:2], ["/usr/bin/codex", "exec"])
+        self.assertIn("workspace-write", args)
+        self.assertIn("on-request", args)
+
+    def test_claude_uses_claude_code_default_permission_mode(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        history = [{"role": "user", "content": "Explain the project"}]
+        completed = subprocess.CompletedProcess([], 0, "Project summary.")
+        with mock.patch.object(prpleai.shutil, "which", return_value="/usr/bin/claude"), \
+                mock.patch.object(prpleai.subprocess, "run", return_value=completed) as run:
+            answer = prpleai.ask_model(cfg, "claude", history)
+        self.assertEqual(answer["content"], "Project summary.")
+        args = run.call_args.args[0]
+        self.assertEqual(args[:4], ["/usr/bin/claude", "-p", "--permission-mode", "default"])
+
+    def test_account_provider_auth_uses_the_official_cli(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        completed = subprocess.CompletedProcess([], 0)
+        with mock.patch.object(prpleai.shutil, "which", return_value="/usr/bin/claude"), \
+                mock.patch.object(prpleai.subprocess, "run", return_value=completed) as run, \
+                mock.patch.object(prpleai, "menu", return_value="Sign in with Claude Code"):
+            prpleai.manage_keys(cfg, "claude")
+        run.assert_called_once_with(["/usr/bin/claude"], check=False)
+
+    def test_account_cli_rejects_image_attachments_explicitly(self):
+        with self.assertRaisesRegex(prpleai.ApiError, "Image attachments"):
+            prpleai.account_prompt([{"role": "user", "content": "Describe this", "images": [["image/png", "abc"]]}])
+
+    def test_account_provider_reports_missing_cli_without_prompting_for_a_key(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        with mock.patch.object(prpleai.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(prpleai.ApiError, "claude CLI is not installed"):
+                prpleai.ask_model(cfg, "claude", [{"role": "user", "content": "Hello"}])
 
     def test_fallback_prefers_capable_available_provider_model(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
@@ -197,24 +249,30 @@ class FeatureTests(unittest.TestCase):
         self.assertIn(prpleai.THEMES["emerald"]["agent"], output.getvalue())
         self.assertIn("Live", output.getvalue())
 
-    def test_banner_renders_logo_with_depth(self):
+    def test_banner_renders_simple_logo(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
         cfg["anim"] = False
         output = io.StringIO()
         with mock.patch.object(prpleai.shutil, "get_terminal_size", return_value=mock.Mock(columns=80)), \
                 contextlib.redirect_stdout(output):
             prpleai.banner(cfg)
-        self.assertIn("▐", output.getvalue())
-        self.assertIn("▔", output.getvalue())
-        self.assertIn("░", output.getvalue())
         self.assertIn("Prple AI", output.getvalue())
+        self.assertNotIn("▐", output.getvalue())
+        self.assertNotIn("░", output.getvalue())
 
-    def test_every_logo_glyph_has_its_own_extrusion(self):
-        for letter in "PRLEAI":
-            with self.subTest(letter=letter):
-                rendered = "\n".join(prpleai.logo_word(prpleai.BIG, letter))
-                self.assertIn("█", rendered)
-                self.assertIn("▓", rendered)
+    def test_banner_animates_a_sparkle_around_the_logo_in_a_terminal(self):
+        class TtyOutput(io.StringIO):
+            def isatty(self):
+                return True
+
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        output = TtyOutput()
+        with mock.patch.object(prpleai.shutil, "get_terminal_size", return_value=mock.Mock(columns=80)), \
+                mock.patch.object(prpleai.time, "sleep") as sleep, \
+                contextlib.redirect_stdout(output):
+            prpleai.banner(cfg)
+        self.assertIn("✦", output.getvalue())
+        self.assertGreater(sleep.call_count, 1)
 
     def test_chat_history_is_automatically_persisted_and_restored(self):
         with tempfile.TemporaryDirectory() as directory, \
