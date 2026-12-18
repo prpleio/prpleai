@@ -1,6 +1,6 @@
 # Prple AI
 
-Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, macOS, and Windows PowerShell. It works with Google Gemini, Groq, OpenRouter, Anthropic Claude, and OpenAI GPT through their APIs.
+Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, macOS, and Windows PowerShell. It works with Google Gemini, Groq, OpenRouter, Anthropic Claude, OpenAI GPT, Cerebras, NVIDIA, and Mistral through their APIs.
 
 [![GitHub release](https://img.shields.io/github/v/release/prpleio/prpleai?display_name=tag)](https://github.com/prpleio/prpleai/releases)
 [![GitHub license](https://img.shields.io/github/license/prpleio/prpleai)](LICENSE)
@@ -11,7 +11,7 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, mac
 
 ## Features
 
-- Interactive terminal coding agent with Google Gemini, Groq, OpenRouter, Anthropic Claude, and OpenAI GPT.
+- Interactive terminal coding agent with Google Gemini, Groq, OpenRouter, Anthropic Claude, OpenAI GPT, Cerebras, NVIDIA, and Mistral.
 - Streams API-provider responses using the active terminal theme, with a clean Prple AI logo and animated orbiting sparkle.
 - Can run shell commands and create or update text files, asking for permission before actions.
 - Sends desktop/mobile notifications when tasks finish, errors occur, or an action needs approval; notification support uses available system tools.
@@ -79,11 +79,16 @@ export GEMINI_API_KEY="your-gemini-api-key"
 # or export OPENROUTER_API_KEY="your-openrouter-api-key"
 # or export ANTHROPIC_API_KEY="your-anthropic-api-key"
 # or export OPENAI_API_KEY="your-openai-api-key"
+# or export CEREBRAS_API_KEY="your-cerebras-api-key"
+# or export NVIDIA_API_KEY="your-nvidia-api-key"
+# or export MISTRAL_API_KEY="your-mistral-api-key"
 ```
 
-The supported variables are `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY`. API keys entered after selecting a provider are masked with asterisks and stored in `~/.prpleai_config.json`; treat the config file and environment variables as secrets. Your prompts and attached files are sent to the provider you choose; with `/fallback` enabled, another configured provider may receive them if the current provider fails. Claude and OpenAI API usage may incur provider charges.
+The supported variables are `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CEREBRAS_API_KEY`, `NVIDIA_API_KEY`, and `MISTRAL_API_KEY`. API keys entered after selecting a provider are masked with asterisks and stored in `~/.prpleai_config.json`; treat the config file and environment variables as secrets. Your prompts and attached files are sent to the provider you choose; with `/fallback` enabled, another configured provider may receive them if the current provider fails. Provider API usage may incur charges.
 
-Create API keys in the provider consoles: [Google AI Studio](https://aistudio.google.com/apikey), [Anthropic Console](https://console.anthropic.com/settings/keys), and [OpenAI Platform](https://platform.openai.com/api-keys). Prple AI sends requests directly to each provider's API.
+Create API keys in the [Google AI Studio](https://aistudio.google.com/apikey), [Anthropic Console](https://console.anthropic.com/settings/keys), [OpenAI Platform](https://platform.openai.com/api-keys), [Cerebras Cloud](https://cloud.cerebras.ai), [NVIDIA build](https://build.nvidia.com), and [Mistral Console](https://console.mistral.ai) dashboards. Prple AI sends requests directly to each provider's API.
+
+GitHub Models is still listed for compatibility, but GitHub retired its catalog and inference APIs on July 30, 2026. Selecting it displays an unavailable message; no request is sent.
 
 If an AI, model-list, or web request loses its network connection or times out, Prple AI displays a waiting animation and retries that same step with increasing delays until it can continue or you press Ctrl+C.
 
@@ -101,7 +106,7 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | --- | --- |
 | `/help` | Show commands |
 | `/status` | Show current settings |
-| `/provider [google\|groq\|openrouter\|claude\|openai]` | Select a provider, then manage API keys (`/provider gpt` is an OpenAI alias) |
+| `/provider [google\|groq\|openrouter\|claude\|openai\|cerebras\|nvidia\|github\|mistral]` | Select a provider, then manage API keys (`/provider gpt` is an OpenAI alias) |
 | `/model [NAME]` | Pick a model or set its name |
 | `/theme [NAME]` | Pick a terminal color theme |
 | `/anim` | Toggle animations |
@@ -139,3 +144,7 @@ Review shell commands before allowing them. The agent can run commands and modif
 | OpenRouter (`openrouter`) | `OPENROUTER_API_KEY` |
 | Anthropic Claude (`claude`) | `ANTHROPIC_API_KEY` |
 | OpenAI GPT (`openai`) | `OPENAI_API_KEY` |
+| Cerebras (`cerebras`) | `CEREBRAS_API_KEY` |
+| NVIDIA (`nvidia`) | `NVIDIA_API_KEY` |
+| GitHub Models (`github`) | Unavailable (service retired July 30, 2026) |
+| Mistral (`mistral`) | `MISTRAL_API_KEY` |

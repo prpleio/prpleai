@@ -12,14 +12,15 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
 SESSION_DIR = os.path.join(HOME, ".prpleai_sessions")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RETRYABLE = {0, 408, 429, 500, 502, 503, 504}   # 0 = network error
-PROVIDERS = ("google", "groq", "openrouter", "claude", "openai")
+PROVIDERS = ("google", "groq", "openrouter", "claude", "openai", "cerebras", "nvidia", "github", "mistral")
+RETIRED_PROVIDERS = {"github": "GitHub Models was retired on July 30, 2026; its catalog and inference APIs are unavailable."}
 MAX_STEPS, MAX_OUTPUT, MAX_HISTORY = 25, 6000, 400_000
 
 DEFAULT_INSTRUCTIONS = """\
@@ -62,11 +63,15 @@ DEFAULTS = {
     "fallback": True, "timeout": 180, "yolo": False,
     "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b",
                "openrouter": "openrouter/free", "claude": "claude-sonnet-4-5",
-               "openai": "gpt-4.1-mini"},
+               "openai": "gpt-4.1-mini", "cerebras": "llama-3.3-70b",
+               "nvidia": "meta/llama-3.3-70b-instruct",
+               "github": "openai/gpt-4.1-mini", "mistral": "mistral-small-latest"},
     "keys": {p: [] for p in PROVIDERS}, "active": {p: 0 for p in PROVIDERS},
 }
 ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY",
-            "claude": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+            "claude": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
+            "cerebras": "CEREBRAS_API_KEY", "nvidia": "NVIDIA_API_KEY",
+            "github": "GITHUB_MODELS_API_KEY", "mistral": "MISTRAL_API_KEY"}
 
 # ---------- config and display ----------
 def migrate():
@@ -181,6 +186,9 @@ def add_keys(cfg, prov):
         print(f"Saved. {prov} now has {len(cfg['keys'][prov])} key(s).")
 
 def manage_keys(cfg, prov):
+    if prov in RETIRED_PROVIDERS:
+        say(cfg, "error", RETIRED_PROVIDERS[prov])
+        return
     while True:
         keys = cfg["keys"][prov]
         names = [key_name(i, k) for i, k in enumerate(keys)]
@@ -793,6 +801,8 @@ def to_anthropic(history):
     return messages
 
 def ask_model(cfg, prov, history, on_text=None):
+    if prov in RETIRED_PROVIDERS:
+        raise ApiError(410, RETIRED_PROVIDERS[prov])
     model, key = cfg["models"][prov], api_key(cfg, prov)
     if not key:
         raise ApiError(401, f"missing {prov} key, select the provider with /provider")
@@ -865,8 +875,15 @@ def ask_model(cfg, prov, history, on_text=None):
         if not content and not calls:
             raise ApiError(502, "empty response from Claude.")
         return {"role": "assistant", "content": "".join(content).strip(), "tool_calls": calls}
-    url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1",
-           "openai": "https://api.openai.com/v1"}[prov]
+    url = {
+        "groq": "https://api.groq.com/openai/v1",
+        "openrouter": "https://openrouter.ai/api/v1",
+        "openai": "https://api.openai.com/v1",
+        "cerebras": "https://api.cerebras.ai/v1",
+        "nvidia": "https://integrate.api.nvidia.com/v1",
+        "github": "https://models.github.ai/inference",
+        "mistral": "https://api.mistral.ai/v1",
+    }[prov]
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
     payload = {"model": model, "messages": to_openai(history), "stream": True, "tools": [
         {"type": "function", "function": {"name": n, "description": d, "parameters": schema(r, "object", "string")}}
@@ -901,6 +918,8 @@ def ask_model(cfg, prov, history, on_text=None):
 
 def fetch_models(cfg, prov=None):
     prov = prov or cfg["provider"]
+    if prov in RETIRED_PROVIDERS:
+        raise ApiError(410, RETIRED_PROVIDERS[prov])
     key = api_key(cfg, prov)
     if prov == "google":
         data = request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
@@ -919,6 +938,19 @@ def fetch_models(cfg, prov=None):
         data = request("https://api.openai.com/v1/models", {"Authorization": f"Bearer {key}"}, cfg=cfg)
         return sorted(model["id"] for model in data.get("data", [])
                       if model["id"].startswith(("gpt-", "o1", "o3", "o4")))
+    model_apis = {
+        "cerebras": ("https://api.cerebras.ai/v1/models", {"Authorization": f"Bearer {key}"}),
+        "nvidia": ("https://integrate.api.nvidia.com/v1/models", {"Authorization": f"Bearer {key}"}),
+        "github": ("https://models.github.ai/catalog/models", {"Authorization": f"Bearer {key}"}),
+        "mistral": ("https://api.mistral.ai/v1/models", {"Authorization": f"Bearer {key}"}),
+    }
+    if prov in model_apis:
+        url, headers = model_apis[prov]
+        data = request(url, headers, cfg=cfg)
+        models = data if isinstance(data, list) else data.get("data", data.get("models", []))
+        return sorted(model_id for model in models if isinstance(model, dict)
+                      for model_id in [model.get("id") or model.get("name")]
+                      if isinstance(model_id, str))
     data = request("https://openrouter.ai/api/v1/models", {}, cfg=cfg)
     return ["openrouter/free"] + sorted(m["id"] for m in data["data"] if m["id"].endswith(":free"))
 
@@ -945,6 +977,10 @@ FALLBACK_MODEL_ORDER = {
                    "google/gemini-2.5-flash:free", "meta-llama/llama-3.3-70b-instruct:free"),
     "claude": ("claude-sonnet-4-5", "claude-3-7-sonnet-latest"),
     "openai": ("gpt-4.1", "gpt-4.1-mini", "gpt-4o"),
+    "cerebras": ("llama-3.3-70b", "llama3.1-8b"),
+    "nvidia": ("meta/llama-3.3-70b-instruct", "meta/llama-3.1-8b-instruct"),
+    "github": ("openai/gpt-4.1", "openai/gpt-4.1-mini"),
+    "mistral": ("mistral-large-latest", "mistral-small-latest"),
 }
 
 def fallback_model(cfg, prov, current, tried):
@@ -1161,7 +1197,8 @@ def ask_with_backup(cfg, prov, history, tried, tried_models):
                     say(cfg, "tool", f"{prov} model {current} failed ({e.code}). Switching to {fallback}.")
                     continue
             used = {p for p, _ in tried}
-            alt = next((p for p in PROVIDERS if p not in used and keys_for(cfg, p)), None)
+            alt = next((p for p in PROVIDERS if p not in used and p not in RETIRED_PROVIDERS
+                        and keys_for(cfg, p)), None)
             if not (cfg["fallback"] and alt and (e.code in RETRYABLE or key_problem(e))):
                 raise
             say(cfg, "tool", f"{prov} unavailable ({e.code}). Continuing with {alt}.")
@@ -1723,6 +1760,9 @@ def main():
                 text, images = result
             else:
                 text, images = inline_mentions(line, pending), []
+            if cfg["provider"] in RETIRED_PROVIDERS:
+                say(cfg, "error", RETIRED_PROVIDERS[cfg["provider"]])
+                continue
             if not api_key(cfg, cfg["provider"]):
                 add_keys(cfg, cfg["provider"])
                 if not api_key(cfg, cfg["provider"]):
