@@ -20,7 +20,10 @@ class FeatureTests(unittest.TestCase):
                 mock.patch.object(prpleai, "CONFIG_PATH", "/tmp/legacy-prpleai-config.json"), \
                 mock.patch("builtins.open", cfg_file):
             cfg = prpleai.load_config()
-        self.assertEqual(prpleai.PROVIDERS, ("google", "groq", "openrouter", "claude", "openai"))
+        self.assertEqual(
+            prpleai.PROVIDERS,
+            ("google", "groq", "openrouter", "claude", "openai", "cerebras", "nvidia", "github", "mistral"),
+        )
         self.assertEqual(cfg["provider"], "google")
         self.assertNotIn("custom", cfg["models"])
         self.assertNotIn("custom", cfg["keys"])
@@ -128,6 +131,71 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[0].args[0], "https://api.anthropic.com/v1/models?limit=1000")
         self.assertEqual(request.call_args_list[0].args[1]["x-api-key"], "claude-key")
         self.assertEqual(request.call_args_list[1].args[1]["Authorization"], "Bearer openai-key")
+
+    def test_new_provider_environment_keys(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        variables = {
+            "CEREBRAS_API_KEY": "cerebras-key",
+            "NVIDIA_API_KEY": "nvidia-key",
+            "MISTRAL_API_KEY": "mistral-key",
+        }
+        with mock.patch.dict(os.environ, variables):
+            self.assertEqual(prpleai.api_key(cfg, "cerebras"), "cerebras-key")
+            self.assertEqual(prpleai.api_key(cfg, "nvidia"), "nvidia-key")
+            self.assertEqual(prpleai.api_key(cfg, "mistral"), "mistral-key")
+
+    def test_openai_compatible_providers_use_their_native_api_endpoints(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        expected = {
+            "cerebras": "https://api.cerebras.ai/v1/chat/completions",
+            "nvidia": "https://integrate.api.nvidia.com/v1/chat/completions",
+            "mistral": "https://api.mistral.ai/v1/chat/completions",
+        }
+        for provider, endpoint in expected.items():
+            with self.subTest(provider=provider):
+                cfg["keys"][provider] = [f"{provider}-key"]
+                events = [{"choices": [{"delta": {"content": "ready"}}]}]
+                with mock.patch.object(prpleai, "stream_events", return_value=iter(events)) as stream:
+                    answer = prpleai.ask_model(cfg, provider, [])
+                self.assertEqual(stream.call_args.args[0], endpoint)
+                self.assertEqual(stream.call_args.args[1]["Authorization"], f"Bearer {provider}-key")
+                self.assertEqual(answer["content"], "ready")
+
+    def test_new_provider_model_discovery_uses_provider_catalogs_and_auth(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        expected = {
+            "cerebras": ("https://api.cerebras.ai/v1/models", {"data": [{"id": "llama-3.3-70b"}]}),
+            "nvidia": ("https://integrate.api.nvidia.com/v1/models", {"data": [{"id": "meta/llama-3.3-70b-instruct"}]}),
+            "mistral": ("https://api.mistral.ai/v1/models", {"data": [{"id": "mistral-small-latest"}]}),
+        }
+        for provider, (endpoint, response) in expected.items():
+            with self.subTest(provider=provider):
+                cfg["keys"][provider] = [f"{provider}-key"]
+                with mock.patch.object(prpleai, "request", return_value=response) as request:
+                    models = prpleai.fetch_models(cfg, provider)
+                self.assertEqual(models, [response[0]["id"] if isinstance(response, list)
+                                          else response["data"][0]["id"]])
+                self.assertEqual(request.call_args.args[0], endpoint)
+                self.assertEqual(request.call_args.args[1]["Authorization"], f"Bearer {provider}-key")
+
+    def test_retired_github_models_fails_clearly_without_api_calls_or_key_prompt(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        with mock.patch.object(prpleai, "request") as request, \
+                mock.patch.object(prpleai, "stream_events") as stream:
+            with self.assertRaises(prpleai.ApiError) as models_error:
+                prpleai.fetch_models(cfg, "github")
+            with self.assertRaises(prpleai.ApiError) as inference_error:
+                prpleai.ask_model(cfg, "github", [])
+        self.assertEqual(models_error.exception.code, 410)
+        self.assertEqual(inference_error.exception.code, 410)
+        self.assertIn("retired", str(inference_error.exception))
+        request.assert_not_called()
+        stream.assert_not_called()
+        output = io.StringIO()
+        with mock.patch.object(prpleai, "menu") as menu, contextlib.redirect_stdout(output):
+            prpleai.manage_keys(cfg, "github")
+        menu.assert_not_called()
+        self.assertIn("retired", output.getvalue())
 
     def test_fallback_prefers_capable_available_provider_model(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
