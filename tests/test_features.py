@@ -3,7 +3,6 @@ import copy
 import io
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -21,7 +20,7 @@ class FeatureTests(unittest.TestCase):
                 mock.patch.object(prpleai, "CONFIG_PATH", "/tmp/legacy-prpleai-config.json"), \
                 mock.patch("builtins.open", cfg_file):
             cfg = prpleai.load_config()
-        self.assertEqual(prpleai.PROVIDERS, ("google", "groq", "openrouter", "claude", "chatgpt"))
+        self.assertEqual(prpleai.PROVIDERS, ("google", "groq", "openrouter", "claude", "openai"))
         self.assertEqual(cfg["provider"], "google")
         self.assertNotIn("custom", cfg["models"])
         self.assertNotIn("custom", cfg["keys"])
@@ -36,75 +35,99 @@ class FeatureTests(unittest.TestCase):
             prpleai.command(cfg, "/provider", "groq", [], [])
         self.assertEqual(seen, [("groq", "groq")])
 
-    def test_continue_with_google_opens_ai_studio_and_adds_a_gemini_key(self):
+    def test_provider_environment_keys_use_vendor_api_key_names(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
-        with mock.patch.object(prpleai, "save_config"), \
-                mock.patch.object(prpleai.webbrowser, "open", return_value=True) as open_browser, \
-                mock.patch.object(prpleai, "add_keys") as add_keys, \
-                contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "claude-secret", "OPENAI_API_KEY": "openai-secret"}):
+            self.assertEqual(prpleai.api_key(cfg, "claude"), "claude-secret")
+            self.assertEqual(prpleai.api_key(cfg, "openai"), "openai-secret")
+
+    def test_legacy_chatgpt_settings_are_migrated_to_openai(self):
+        cfg_file = mock.mock_open(read_data=json.dumps({
+            "provider": "chatgpt", "models": {"chatgpt": "gpt-4o"},
+            "keys": {"chatgpt": ["legacy-key"]}, "active": {"chatgpt": 0},
+        }))
+        with mock.patch.object(prpleai, "migrate"), \
+                mock.patch.object(prpleai, "CONFIG_PATH", "/tmp/legacy-chatgpt-config.json"), \
+                mock.patch("builtins.open", cfg_file):
+            cfg = prpleai.load_config()
+        self.assertEqual(cfg["provider"], "openai")
+        self.assertEqual(cfg["models"]["openai"], "gpt-4o")
+        self.assertEqual(cfg["keys"]["openai"], ["legacy-key"])
+        self.assertNotIn("chatgpt", cfg["keys"])
+
+    def test_gpt_alias_selects_openai_and_continue_command_is_removed(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        with mock.patch.object(prpleai, "save_config"), mock.patch.object(prpleai, "manage_keys"):
+            prpleai.command(cfg, "/provider", "gpt", [], [])
+        self.assertEqual(cfg["provider"], "openai")
+        self.assertNotIn("/continue", prpleai.HELP)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
             prpleai.command(cfg, "/continue", "with Google", [], [])
-        self.assertEqual(cfg["provider"], "google")
-        open_browser.assert_called_once_with("https://aistudio.google.com/apikey", new=2)
-        add_keys.assert_called_once_with(cfg, "google")
+        self.assertIn("Unknown command", output.getvalue())
 
-    def test_google_key_menu_offers_browser_sign_in(self):
+    def test_claude_stream_uses_anthropic_api_and_converts_tool_call(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
-        with mock.patch.object(prpleai, "menu", side_effect=["Continue with Google", None]) as menu, \
-                mock.patch.object(prpleai, "continue_with_google") as continue_google:
-            prpleai.manage_keys(cfg, "google")
-        self.assertIn("Continue with Google", menu.call_args_list[0].args[2])
-        continue_google.assert_called_once_with(cfg)
+        cfg["keys"]["claude"] = ["claude-key"]
+        history = [{"role": "user", "content": "Run a command", "images": []}]
+        events = [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": "Running."}},
+            {"type": "content_block_start", "index": 1,
+             "content_block": {"type": "tool_use", "id": "tool-1", "name": "run_shell", "input": {}}},
+            {"type": "content_block_delta", "index": 1,
+             "delta": {"type": "input_json_delta", "partial_json": '{"command":"pwd"}'}},
+        ]
+        emitted = []
+        with mock.patch.object(prpleai, "stream_events", return_value=iter(events)) as stream:
+            answer = prpleai.ask_model(cfg, "claude", history, emitted.append)
+        args = stream.call_args.args
+        self.assertEqual(args[0], "https://api.anthropic.com/v1/messages")
+        self.assertEqual(args[1]["x-api-key"], "claude-key")
+        self.assertEqual(args[1]["anthropic-version"], "2023-06-01")
+        self.assertEqual(args[2]["messages"], [{"role": "user", "content": [{"type": "text", "text": "Run a command"}]}])
+        self.assertEqual(answer["tool_calls"], [{"id": "tool-1", "name": "run_shell", "args": {"command": "pwd"}}])
+        self.assertEqual(answer["content"], "Running.")
+        self.assertEqual(emitted, ["Running."])
 
-    def test_account_providers_do_not_request_or_store_api_keys(self):
+    def test_anthropic_history_converts_images_and_tool_results(self):
+        history = [
+            {"role": "user", "content": "Inspect this", "images": [["image/png", "abc"]]},
+            {"role": "assistant", "content": "Checking.", "tool_calls": [
+                {"id": "tool-1", "name": "run_shell", "args": {"command": "pwd"}}]},
+            {"role": "tool", "tool_call_id": "tool-1", "name": "run_shell", "content": "/workspace"},
+        ]
+        messages = prpleai.to_anthropic(history)
+        self.assertEqual(messages[0]["content"][0]["source"]["data"], "abc")
+        self.assertEqual(messages[1]["content"][1]["type"], "tool_use")
+        self.assertEqual(messages[2]["content"][0]["tool_use_id"], "tool-1")
+
+    def test_openai_stream_uses_openai_api_and_emits_text(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
-        for provider in ("claude", "chatgpt"):
-            with self.subTest(provider=provider):
-                self.assertEqual(prpleai.keys_for(cfg, provider), [])
-                self.assertEqual(prpleai.api_key(cfg, provider), "")
-                self.assertEqual(prpleai.fetch_models(cfg, provider), ["default"])
+        cfg["keys"]["openai"] = ["openai-key"]
+        events = [{"choices": [{"delta": {"content": "Hello"}}]}]
+        emitted = []
+        with mock.patch.object(prpleai, "stream_events", return_value=iter(events)) as stream:
+            answer = prpleai.ask_model(cfg, "openai", [], emitted.append)
+        self.assertEqual(stream.call_args.args[0], "https://api.openai.com/v1/chat/completions")
+        self.assertEqual(stream.call_args.args[1]["Authorization"], "Bearer openai-key")
+        self.assertEqual(answer["content"], "Hello")
+        self.assertEqual(emitted, ["Hello"])
 
-    def test_chatgpt_uses_codex_with_workspace_scoped_permissions(self):
+    def test_claude_and_openai_model_discovery_use_vendor_api_keys(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
-        history = [{"role": "user", "content": "Update the README"}]
-        completed = subprocess.CompletedProcess([], 0, "Updated the README.")
-        with mock.patch.object(prpleai.shutil, "which", return_value="/usr/bin/codex"), \
-                mock.patch.object(prpleai.subprocess, "run", return_value=completed) as run:
-            answer = prpleai.ask_model(cfg, "chatgpt", history)
-        self.assertEqual(answer["content"], "Updated the README.")
-        args = run.call_args.args[0]
-        self.assertEqual(args[:2], ["/usr/bin/codex", "exec"])
-        self.assertIn("workspace-write", args)
-        self.assertIn("on-request", args)
-
-    def test_claude_uses_claude_code_default_permission_mode(self):
-        cfg = copy.deepcopy(prpleai.DEFAULTS)
-        history = [{"role": "user", "content": "Explain the project"}]
-        completed = subprocess.CompletedProcess([], 0, "Project summary.")
-        with mock.patch.object(prpleai.shutil, "which", return_value="/usr/bin/claude"), \
-                mock.patch.object(prpleai.subprocess, "run", return_value=completed) as run:
-            answer = prpleai.ask_model(cfg, "claude", history)
-        self.assertEqual(answer["content"], "Project summary.")
-        args = run.call_args.args[0]
-        self.assertEqual(args[:4], ["/usr/bin/claude", "-p", "--permission-mode", "default"])
-
-    def test_account_provider_auth_uses_the_official_cli(self):
-        cfg = copy.deepcopy(prpleai.DEFAULTS)
-        completed = subprocess.CompletedProcess([], 0)
-        with mock.patch.object(prpleai.shutil, "which", return_value="/usr/bin/claude"), \
-                mock.patch.object(prpleai.subprocess, "run", return_value=completed) as run, \
-                mock.patch.object(prpleai, "menu", return_value="Sign in with Claude Code"):
-            prpleai.manage_keys(cfg, "claude")
-        run.assert_called_once_with(["/usr/bin/claude"], check=False)
-
-    def test_account_cli_rejects_image_attachments_explicitly(self):
-        with self.assertRaisesRegex(prpleai.ApiError, "Image attachments"):
-            prpleai.account_prompt([{"role": "user", "content": "Describe this", "images": [["image/png", "abc"]]}])
-
-    def test_account_provider_reports_missing_cli_without_prompting_for_a_key(self):
-        cfg = copy.deepcopy(prpleai.DEFAULTS)
-        with mock.patch.object(prpleai.shutil, "which", return_value=None):
-            with self.assertRaisesRegex(prpleai.ApiError, "claude CLI is not installed"):
-                prpleai.ask_model(cfg, "claude", [{"role": "user", "content": "Hello"}])
+        cfg["keys"]["claude"] = ["claude-key"]
+        cfg["keys"]["openai"] = ["openai-key"]
+        with mock.patch.object(prpleai, "request", side_effect=[
+                {"data": [{"id": "claude-sonnet-4-5"}]},
+                {"data": [{"id": "gpt-4.1-mini"}, {"id": "whisper-1"}]},
+        ]) as request:
+            self.assertEqual(prpleai.fetch_models(cfg, "claude"), ["claude-sonnet-4-5"])
+            self.assertEqual(prpleai.fetch_models(cfg, "openai"), ["gpt-4.1-mini"])
+        self.assertEqual(request.call_args_list[0].args[0], "https://api.anthropic.com/v1/models?limit=1000")
+        self.assertEqual(request.call_args_list[0].args[1]["x-api-key"], "claude-key")
+        self.assertEqual(request.call_args_list[1].args[1]["Authorization"], "Bearer openai-key")
 
     def test_fallback_prefers_capable_available_provider_model(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
