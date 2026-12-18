@@ -29,6 +29,32 @@ class FeatureTests(unittest.TestCase):
         self.assertNotIn("custom", cfg["keys"])
         self.assertNotIn("custom_url", cfg)
 
+    def test_existing_default_websearch_setting_is_migrated_to_enabled(self):
+        cfg_file = mock.mock_open(read_data='{"websearch": false}')
+        with mock.patch.object(prpleai, "migrate"), \
+                mock.patch.object(prpleai, "CONFIG_PATH", "/tmp/legacy-prpleai-config.json"), \
+                mock.patch("builtins.open", cfg_file):
+            cfg = prpleai.load_config()
+        self.assertTrue(cfg["websearch"])
+        self.assertEqual(cfg["config_version"], 2)
+
+    def test_old_default_rules_are_replaced_with_terminal_agent_rules(self):
+        rules_file = mock.mock_open(read_data=prpleai.LEGACY_DEFAULT_INSTRUCTIONS)
+        with mock.patch.object(prpleai, "INSTRUCTIONS_PATH", "/tmp/legacy-prpleai-instructions.txt"), \
+                mock.patch("builtins.open", rules_file):
+            self.assertEqual(prpleai.read_rules(), prpleai.DEFAULT_INSTRUCTIONS)
+
+    def test_custom_rules_keep_terminal_defaults_and_save_token_guidance(self):
+        rules_file = mock.mock_open(read_data="Prefer concise answers.")
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["savetoken"] = True
+        with mock.patch.object(prpleai, "INSTRUCTIONS_PATH", "/tmp/custom-prpleai-instructions.txt"), \
+                mock.patch("builtins.open", rules_file):
+            instructions = prpleai.instructions(cfg)
+        self.assertIn("search recent web sources first", instructions)
+        self.assertIn("Additional user rules:\nPrefer concise answers.", instructions)
+        self.assertIn("avoid duplicate searches or tool calls", instructions)
+
     def test_provider_selection_opens_key_management_after_setting_provider(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
         seen = []
@@ -217,6 +243,18 @@ class FeatureTests(unittest.TestCase):
                 prpleai.ask_with_backup(cfg, "google", [], set(), set())
         fallback.assert_not_called()
 
+    def test_rate_limit_falls_back_to_another_configured_provider(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["keys"]["google"] = ["google-key"]
+        cfg["keys"]["openai"] = ["openai-key"]
+        reply = {"role": "assistant", "content": "ready", "tool_calls": []}
+        with mock.patch.object(prpleai, "ask_model",
+                               side_effect=[prpleai.ApiError(429, "quota exceeded"), reply]) as ask, \
+                mock.patch.object(prpleai, "say"), mock.patch.object(prpleai, "save_config"):
+            result, provider = prpleai.ask_with_backup(cfg, "google", [], set(), set())
+        self.assertEqual((result, provider), (reply, "openai"))
+        self.assertEqual([call.args[1] for call in ask.call_args_list], ["google", "openai"])
+
     def test_google_stream_emits_text_as_chunks_arrive(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
         cfg["keys"]["google"] = ["test-key"]
@@ -243,7 +281,8 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual((result, provider), (reply, "google"))
         self.assertEqual(ask.call_count, 2)
         self.assertEqual(ask.call_args_list[0].args[:3], ask.call_args_list[1].args[:3])
-        wait.assert_called_once_with(cfg, 1)
+        wait.assert_called_once()
+        self.assertEqual(wait.call_args.args[:2], (cfg, 1))
 
     def test_service_unavailable_retries_with_increasing_delays(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
@@ -257,6 +296,33 @@ class FeatureTests(unittest.TestCase):
             result, provider = prpleai.ask_with_backup(cfg, "google", [], set(), set())
         self.assertEqual((result, provider), (reply, "google"))
         self.assertEqual([call.args[1] for call in wait.call_args_list], [1, 2])
+
+    def test_service_unavailable_retries_at_most_three_times_and_reports_reason(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["keys"]["google"] = ["test-key"]
+        cfg["fallback"] = False
+        output = io.StringIO()
+        with mock.patch.object(prpleai, "ask_model", side_effect=prpleai.ApiError(503, "provider busy")) as ask, \
+                mock.patch.object(prpleai, "wait_for_network") as wait, \
+                mock.patch.object(prpleai.sys, "stdout", output), \
+                mock.patch.object(prpleai, "say", side_effect=lambda config, role, text: print(text)):
+            with self.assertRaises(prpleai.ApiError):
+                prpleai.ask_with_backup(cfg, "google", [], set(), set())
+        self.assertEqual(ask.call_count, 4)
+        self.assertEqual(wait.call_count, 3)
+        self.assertIn("HTTP 503: provider busy", output.getvalue())
+
+    def test_retry_limit_is_shared_across_provider_fallbacks(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        cfg["keys"]["google"] = ["google-key"]
+        cfg["keys"]["openai"] = ["openai-key"]
+        with mock.patch.object(prpleai, "ask_model", side_effect=prpleai.ApiError(503, "busy")) as ask, \
+                mock.patch.object(prpleai, "wait_for_network") as wait, \
+                mock.patch.object(prpleai, "say"):
+            with self.assertRaises(prpleai.ApiError):
+                prpleai.ask_with_backup(cfg, "google", [], set(), set())
+        self.assertEqual(ask.call_count, 5)
+        self.assertEqual(wait.call_count, 3)
 
     def test_network_wait_displays_reconnection_message(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
@@ -273,7 +339,26 @@ class FeatureTests(unittest.TestCase):
                                side_effect=[OSError("offline"), response]), \
                 mock.patch.object(prpleai, "wait_for_network") as wait:
             self.assertEqual(prpleai.request("https://example.com/models", {}, cfg=cfg), {"ok": True})
-        wait.assert_called_once_with(cfg, 1)
+        wait.assert_called_once()
+        self.assertEqual(wait.call_args.args[:2], (cfg, 1))
+
+    def test_model_list_request_stops_after_three_retries_and_shows_error(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        output = io.StringIO()
+
+        def unavailable(*args, **kwargs):
+            raise prpleai.urllib.error.HTTPError(
+                "https://example.com/models", 503, "busy", {}, io.BytesIO(b"model service busy"))
+
+        with mock.patch.object(prpleai.urllib.request, "urlopen", side_effect=unavailable) as urlopen, \
+                mock.patch.object(prpleai, "wait_for_network") as wait, \
+                mock.patch.object(prpleai.sys, "stdout", output), \
+                mock.patch.object(prpleai, "say", side_effect=lambda config, role, text: print(text)):
+            with self.assertRaises(prpleai.ApiError):
+                prpleai.request("https://example.com/models", {}, cfg=cfg)
+        self.assertEqual(urlopen.call_count, 4)
+        self.assertEqual(wait.call_count, 3)
+        self.assertIn("HTTP 503: model service busy", wait.call_args.args[2])
 
     def test_web_access_needs_enablement_but_skips_approval_when_enabled(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
@@ -342,16 +427,16 @@ class FeatureTests(unittest.TestCase):
 
     def test_banner_renders_simple_logo(self):
         cfg = copy.deepcopy(prpleai.DEFAULTS)
-        cfg["anim"] = False
         output = io.StringIO()
         with mock.patch.object(prpleai.shutil, "get_terminal_size", return_value=mock.Mock(columns=80)), \
                 contextlib.redirect_stdout(output):
             prpleai.banner(cfg)
-        self.assertIn("Prple AI", output.getvalue())
+        self.assertIn("PRPLE AI", output.getvalue())
+        self.assertIn("╭──────────────╮", output.getvalue())
         self.assertNotIn("▐", output.getvalue())
         self.assertNotIn("░", output.getvalue())
 
-    def test_banner_animates_a_sparkle_around_the_logo_in_a_terminal(self):
+    def test_banner_never_animates_around_the_logo_in_a_terminal(self):
         class TtyOutput(io.StringIO):
             def isatty(self):
                 return True
@@ -362,8 +447,32 @@ class FeatureTests(unittest.TestCase):
                 mock.patch.object(prpleai.time, "sleep") as sleep, \
                 contextlib.redirect_stdout(output):
             prpleai.banner(cfg)
-        self.assertIn("✦", output.getvalue())
-        self.assertGreater(sleep.call_count, 1)
+        self.assertNotIn("✦", output.getvalue())
+        sleep.assert_not_called()
+
+    def test_save_token_mode_trims_request_context_without_changing_saved_history(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        history = []
+        for i in range(5):
+            history.extend([
+                {"role": "user", "content": f"request {i}"},
+                {"role": "tool", "content": "x" * 5000},
+            ])
+        cfg["savetoken"] = False
+        self.assertIs(prpleai.history_for_request(cfg, history), history)
+        cfg["savetoken"] = True
+        compact = prpleai.history_for_request(cfg, history)
+        self.assertEqual(len([m for m in compact if m["role"] == "user"]), 4)
+        self.assertLess(len(compact[1]["content"]), 5000)
+        self.assertEqual(len(history), 10)
+
+    def test_save_token_command_toggles_and_persists_setting(self):
+        cfg = copy.deepcopy(prpleai.DEFAULTS)
+        with mock.patch.object(prpleai, "save_config") as save, contextlib.redirect_stdout(io.StringIO()):
+            prpleai.command(cfg, "/savetoken", "on", [], [])
+        self.assertTrue(cfg["savetoken"])
+        save.assert_called_once_with(cfg)
+        self.assertIn("/savetoken", prpleai.HELP)
 
     def test_chat_history_is_automatically_persisted_and_restored(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -375,6 +484,20 @@ class FeatureTests(unittest.TestCase):
             self.assertEqual(prpleai.load_active_session(), messages)
             self.assertEqual(prpleai.list_sessions()[0]["id"], session_id)
             self.assertTrue(os.path.isfile(os.path.join(directory, ".active")))
+
+    def test_session_updates_keep_one_complete_active_chat(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(prpleai, "SESSION_DIR", directory), \
+                mock.patch.object(prpleai, "ACTIVE_SESSION_ID", None):
+            prpleai.save_session([{"role": "user", "content": "First message"}])
+            session_id = prpleai.ACTIVE_SESSION_ID
+            prpleai.save_session([
+                {"role": "user", "content": "First message"},
+                {"role": "assistant", "content": "Saved response"},
+            ])
+            sessions = prpleai.list_sessions()
+            self.assertEqual([session["id"] for session in sessions], [session_id])
+            self.assertEqual(prpleai.load_active_session()[-1]["content"], "Saved response")
 
     def test_chat_history_saves_a_concise_purpose_title(self):
         with tempfile.TemporaryDirectory() as directory, \

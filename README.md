@@ -12,13 +12,14 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, mac
 ## Features
 
 - Interactive terminal coding agent with Google Gemini, Groq, OpenRouter, Anthropic Claude, OpenAI GPT, Cerebras, NVIDIA, and Mistral.
-- Streams API-provider responses using the active terminal theme, with a clean Prple AI logo and animated orbiting sparkle.
+- Streams API-provider responses using the active terminal theme, with a larger static Prple AI wordmark.
 - Can run shell commands and create or update text files, asking for permission before actions.
 - Sends desktop/mobile notifications when tasks finish, errors occur, or an action needs approval; notification support uses available system tools.
 - Attach source files, text files, and images to a request with `/attach PATH` or `@PATH`.
 - Switch providers and models, manage API keys, and customize terminal themes.
-- Automatically save conversations with concise purpose-based titles; use `/history` to continue or delete previous chats, and add persistent agent rules.
-- Automatic model/provider fallback, network reconnection retries, and increasing-delay retries when a model is temporarily overloaded; `/yolo` controls file and shell approvals, while `/websearch` independently allows automatic web access.
+- Automatically save conversations with concise purpose-based titles; use `/history` to continue or delete previous chats, and add persistent terminal-agent rules.
+- Automatic model/provider fallback, including switching providers when configured keys hit quota limits; temporary network and service failures are reported with a reason and retried at most three times.
+- `/savetoken` reduces repeated context and discourages redundant searches and tool calls. Web search is enabled by default for current information and new-tool research; `/websearch off` disables it.
 
 ## Installation in Termux
 
@@ -90,9 +91,9 @@ Create API keys in the [Google AI Studio](https://aistudio.google.com/apikey), [
 
 GitHub Models is still listed for compatibility, but GitHub retired its catalog and inference APIs on July 30, 2026. Selecting it displays an unavailable message; no request is sent.
 
-If an AI, model-list, or web request loses its network connection or times out, Prple AI displays a waiting animation and retries that same step with increasing delays until it can continue or you press Ctrl+C.
+If an AI, model-list, or web request loses its network connection or times out, Prple AI shows the failure reason and retry count, then stops after at most three retries. With `/fallback` enabled, it then tries another available key, model, or provider when possible.
 
-Enable `/websearch` to allow the AI to search DuckDuckGo and read public web pages automatically without per-request approval. Web access is off by default.
+Web search is enabled by default so the agent can look up current information and research new kinds of tools using DuckDuckGo and public web pages. Disable it with `/websearch off`; enable it again with `/websearch on`. No per-request approval is prompted while web search is enabled.
 
 Notifications are on by default and can be toggled with `/notify`. Termux uses `termux-notification` (install the Termux:API package/app); Linux uses `notify-send` when available; Windows uses PowerShell's notification balloon. A terminal bell is used if no native notification service is available.
 
@@ -111,6 +112,7 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | `/theme [NAME]` | Pick a terminal color theme |
 | `/anim` | Toggle animations |
 | `/websearch` | Toggle automatic web search and page reading |
+| `/savetoken [on\|off]` | Reduce repeated context and redundant tool requests |
 | `/notify [on\|off]` | Toggle task, error, and approval notifications |
 | `/attach [PATH]` | Attach a file or choose a recent file |
 | `/paste` | Enter a multi-line request |
