@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prple AI: a terminal AI agent for Termux / Linux / macOS / Windows."""
 import base64, codecs, difflib, getpass, html.parser, ipaddress, json, mimetypes, os, random, re, shlex, shutil, signal
-import subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request, webbrowser
+import subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 try:
     import readline
@@ -12,19 +12,14 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
 SESSION_DIR = os.path.join(HOME, ".prpleai_sessions")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 RETRYABLE = {0, 408, 429, 500, 502, 503, 504}   # 0 = network error
-PROVIDERS = ("google", "groq", "openrouter", "claude", "chatgpt")
-ACCOUNT_CLIS = {"claude": "claude", "chatgpt": "codex"}
-ACCOUNT_LOGIN_LABELS = {
-    "claude": "Sign in with Claude Code",
-    "chatgpt": "Sign in with ChatGPT (Codex)",
-}
+PROVIDERS = ("google", "groq", "openrouter", "claude", "openai")
 MAX_STEPS, MAX_OUTPUT, MAX_HISTORY = 25, 6000, 400_000
 
 DEFAULT_INSTRUCTIONS = """\
@@ -66,10 +61,12 @@ DEFAULTS = {
     "provider": "google", "theme": "purple", "anim": True, "websearch": False, "notifications": True,
     "fallback": True, "timeout": 180, "yolo": False,
     "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b",
-               "openrouter": "openrouter/free", "claude": "default", "chatgpt": "default"},
+               "openrouter": "openrouter/free", "claude": "claude-sonnet-4-5",
+               "openai": "gpt-4.1-mini"},
     "keys": {p: [] for p in PROVIDERS}, "active": {p: 0 for p in PROVIDERS},
 }
-ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+            "claude": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 
 # ---------- config and display ----------
 def migrate():
@@ -83,6 +80,7 @@ def migrate():
 def load_config():
     migrate()
     cfg = json.loads(json.dumps(DEFAULTS))
+    saved = {}
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             saved = json.load(f)
@@ -99,6 +97,17 @@ def load_config():
     for p, v in cfg["keys"].items():   # old format: one key as text
         if isinstance(v, str):
             cfg["keys"][p] = [v] if v else []
+    if "chatgpt" in cfg["models"]:
+        old_model = cfg["models"].pop("chatgpt")
+        if old_model != "default" and "openai" not in saved.get("models", {}):
+            cfg["models"]["openai"] = old_model
+    old_keys = cfg["keys"].pop("chatgpt", [])
+    cfg["keys"]["openai"] = list(dict.fromkeys(cfg["keys"].get("openai", []) + old_keys))
+    old_active = cfg["active"].pop("chatgpt", 0)
+    if old_keys and "openai" not in saved.get("active", {}):
+        cfg["active"]["openai"] = old_active
+    if cfg["provider"] == "chatgpt":
+        cfg["provider"] = "openai"
     cfg["provider"] = cfg["provider"] if cfg["provider"] in PROVIDERS else DEFAULTS["provider"]
     for key in ("keys", "active", "models"):
         cfg[key].pop("custom", None)
@@ -114,8 +123,6 @@ def save_config(cfg):
     os.chmod(CONFIG_PATH, 0o600)
 
 def keys_for(cfg, prov):
-    if prov in ACCOUNT_CLIS:
-        return []
     env = os.environ.get(ENV_KEYS.get(prov, ""), "")
     return cfg["keys"].get(prov) or ([env] if env else [])
 
@@ -174,24 +181,16 @@ def add_keys(cfg, prov):
         print(f"Saved. {prov} now has {len(cfg['keys'][prov])} key(s).")
 
 def manage_keys(cfg, prov):
-    if prov in ACCOUNT_CLIS:
-        choice = menu(cfg, f"{prov} account", [ACCOUNT_LOGIN_LABELS[prov]])
-        if choice:
-            authorize_account(cfg, prov)
-        return
     while True:
         keys = cfg["keys"][prov]
         names = [key_name(i, k) for i, k in enumerate(keys)]
         current = names[key_index(cfg, prov)] if names else None
-        options = names + ["+ Add keys"] + (["Continue with Google"] if prov == "google" else []) \
-            + (["- Remove a key"] if names else [])
+        options = names + ["+ Add keys"] + (["- Remove a key"] if names else [])
         choice = menu(cfg, f"{prov} keys (* = in use, q = done)", options, current)
         if choice is None:
             return
         if choice == "+ Add keys":
             add_keys(cfg, prov)
-        elif choice == "Continue with Google":
-            continue_with_google(cfg)
         elif choice == "- Remove a key":
             gone = menu(cfg, "Remove which key?", names)
             if gone:
@@ -204,75 +203,6 @@ def manage_keys(cfg, prov):
             cfg["active"][prov] = names.index(choice)
             save_config(cfg)
             return print(f"Now using {choice}")
-
-def continue_with_google(cfg):
-    url = "https://aistudio.google.com/apikey"
-    print("Sign in with Google and create a Gemini API key in AI Studio.")
-    if not webbrowser.open(url, new=2):
-        print(f"Open this URL in your browser: {url}")
-    add_keys(cfg, "google")
-
-def authorize_account(cfg, prov):
-    executable = shutil.which(ACCOUNT_CLIS[prov])
-    if not executable:
-        say(cfg, "error", f"{ACCOUNT_CLIS[prov]} CLI is not installed. Install it and sign in with /provider.")
-        return
-    if prov == "claude":
-        print("Claude Code will open. Run /login, complete sign-in, then /exit to return to Prple AI.")
-        args = [executable]
-    else:
-        print("Codex will open its official ChatGPT account sign-in flow.")
-        args = [executable, "login"]
-    result = subprocess.run(args, check=False)
-    if result.returncode:
-        say(cfg, "error", f"{ACCOUNT_CLIS[prov]} sign-in exited with status {result.returncode}.")
-    else:
-        print(f"{ACCOUNT_CLIS[prov]} sign-in command finished; account state is managed by that CLI.")
-
-def account_prompt(history):
-    if any(m.get("images") for m in history if m["role"] == "user"):
-        raise ApiError(400, "Image attachments are not supported by the account CLI providers yet.")
-    turns = []
-    for message in history:
-        if message["role"] == "user":
-            turns.append(f"User:\n{message['content']}")
-        elif message["role"] == "assistant":
-            turns.append(f"Assistant:\n{message['content'] or '(no text)'}")
-        else:
-            turns.append(f"Tool result ({message.get('name', 'tool')}):\n{message['content']}")
-    context = "\n\n".join(turns)
-    if len(context) > 12000:
-        context = "[Earlier conversation omitted.]\n\n" + context[-12000:]
-    return f"{instructions()}\n\nContinue this conversation and complete the latest request:\n\n{context}"
-
-def ask_account_cli(cfg, prov, history, on_text=None):
-    executable = shutil.which(ACCOUNT_CLIS[prov])
-    if not executable:
-        raise ApiError(404, f"{ACCOUNT_CLIS[prov]} CLI is not installed. Install it and sign in through /provider.")
-    model = cfg["models"][prov]
-    prompt = account_prompt(history)
-    if prov == "claude":
-        args = [executable, "-p", "--permission-mode", "default"]
-    else:
-        args = [executable, "exec", "--sandbox", "workspace-write",
-                "--ask-for-approval", "on-request"]
-    if model != "default":
-        args.extend(["--model", model])
-    args.append(prompt)
-    try:
-        result = subprocess.run(args, stdout=subprocess.PIPE, text=True, timeout=cfg["timeout"], check=False)
-    except subprocess.TimeoutExpired as e:
-        raise ApiError(408, f"{ACCOUNT_CLIS[prov]} timed out; increase the CLI timeout or retry.") from e
-    except OSError as e:
-        raise ApiError(500, f"could not start {ACCOUNT_CLIS[prov]}: {e}") from e
-    if result.returncode:
-        raise ApiError(500, f"{ACCOUNT_CLIS[prov]} exited with status {result.returncode}; check its sign-in and permissions.")
-    answer = result.stdout.strip()
-    if not answer:
-        raise ApiError(502, f"{ACCOUNT_CLIS[prov]} returned no final response.")
-    if on_text:
-        on_text(answer)
-    return {"role": "assistant", "content": answer, "tool_calls": []}
 
 def paint(cfg, role, text):
     return THEMES.get(cfg["theme"], THEMES["purple"])[role] + text + "\033[0m"
@@ -836,9 +766,33 @@ def to_openai(history):
             out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
     return out
 
+def to_anthropic(history):
+    messages = []
+    for message in history:
+        if message["role"] == "user":
+            content = [{"type": "text", "text": message["content"]}]
+            content[:0] = [{"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}
+                           for mime, data in message.get("images", [])]
+            role = "user"
+        elif message["role"] == "assistant":
+            content = []
+            if message["content"]:
+                content.append({"type": "text", "text": message["content"]})
+            content.extend({"type": "tool_use", "id": tool["id"], "name": tool["name"],
+                            "input": tool["args"]} for tool in message["tool_calls"])
+            content = content or [{"type": "text", "text": "(working)"}]
+            role = "assistant"
+        else:
+            content = [{"type": "tool_result", "tool_use_id": message["tool_call_id"],
+                        "content": message["content"]}]
+            role = "user"
+        if messages and messages[-1]["role"] == role:
+            messages[-1]["content"].extend(content)
+        else:
+            messages.append({"role": role, "content": content})
+    return messages
+
 def ask_model(cfg, prov, history, on_text=None):
-    if prov in ACCOUNT_CLIS:
-        return ask_account_cli(cfg, prov, history, on_text)
     model, key = cfg["models"][prov], api_key(cfg, prov)
     if not key:
         raise ApiError(401, f"missing {prov} key, select the provider with /provider")
@@ -866,7 +820,53 @@ def ask_model(cfg, prov, history, on_text=None):
                  for i, p in enumerate(parts) if "functionCall" in p]
         text = "".join(p["text"] for p in parts if "text" in p and not p.get("thought"))
         return {"role": "assistant", "content": text.strip(), "tool_calls": calls, "gemini": {"role": "model", "parts": parts}}
-    url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}[prov]
+    if prov == "claude":
+        payload = {"model": model, "max_tokens": 8192, "system": instructions(),
+                   "messages": to_anthropic(history), "stream": True, "tools": [
+                       {"name": name, "description": description,
+                        "input_schema": schema(required, "object", "string")}
+                       for name, description, required in specs_for(cfg)]}
+        headers = {"Content-Type": "application/json", "x-api-key": key,
+                   "anthropic-version": "2023-06-01"}
+        content, blocks = [], {}
+        for event in stream_events("https://api.anthropic.com/v1/messages", headers, payload):
+            if event.get("type") == "error":
+                error = event.get("error") or {}
+                raise ApiError(502, str(error.get("message", error))[:400])
+            if event.get("type") == "content_block_start":
+                block = event.get("content_block") or {}
+                index = event.get("index", len(blocks))
+                if block.get("type") == "tool_use":
+                    blocks[index] = {"id": block["id"], "name": block["name"],
+                                     "input": block.get("input") or {}, "arguments": ""}
+                elif block.get("type") == "text":
+                    blocks[index] = {"type": "text"}
+            elif event.get("type") == "content_block_delta":
+                index = event.get("index")
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    text = delta.get("text", "")
+                    content.append(text)
+                    if on_text:
+                        on_text(text)
+                elif delta.get("type") == "input_json_delta" and index in blocks:
+                    blocks[index]["arguments"] += delta.get("partial_json", "")
+        calls = []
+        for block in blocks.values():
+            if "name" not in block:
+                continue
+            try:
+                args = json.loads(block["arguments"] or json.dumps(block["input"]))
+            except ValueError as e:
+                raise ApiError(502, f"invalid Claude tool arguments: {e}") from e
+            if not isinstance(args, dict):
+                raise ApiError(502, "Claude returned invalid tool arguments.")
+            calls.append({"id": block["id"], "name": block["name"], "args": args})
+        if not content and not calls:
+            raise ApiError(502, "empty response from Claude.")
+        return {"role": "assistant", "content": "".join(content).strip(), "tool_calls": calls}
+    url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1",
+           "openai": "https://api.openai.com/v1"}[prov]
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
     payload = {"model": model, "messages": to_openai(history), "stream": True, "tools": [
         {"type": "function", "function": {"name": n, "description": d, "parameters": schema(r, "object", "string")}}
@@ -901,8 +901,6 @@ def ask_model(cfg, prov, history, on_text=None):
 
 def fetch_models(cfg, prov=None):
     prov = prov or cfg["provider"]
-    if prov in ACCOUNT_CLIS:
-        return [cfg["models"][prov]]
     key = api_key(cfg, prov)
     if prov == "google":
         data = request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
@@ -913,6 +911,14 @@ def fetch_models(cfg, prov=None):
     if prov == "groq":
         data = request("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {key}"}, cfg=cfg)
         return sorted(m["id"] for m in data["data"] if not any(x in m["id"] for x in ("whisper", "guard", "tts")))
+    if prov == "claude":
+        data = request("https://api.anthropic.com/v1/models?limit=1000",
+                       {"x-api-key": key, "anthropic-version": "2023-06-01"}, cfg=cfg)
+        return sorted(model["id"] for model in data.get("data", []))
+    if prov == "openai":
+        data = request("https://api.openai.com/v1/models", {"Authorization": f"Bearer {key}"}, cfg=cfg)
+        return sorted(model["id"] for model in data.get("data", [])
+                      if model["id"].startswith(("gpt-", "o1", "o3", "o4")))
     data = request("https://openrouter.ai/api/v1/models", {}, cfg=cfg)
     return ["openrouter/free"] + sorted(m["id"] for m in data["data"] if m["id"].endswith(":free"))
 
@@ -937,8 +943,8 @@ FALLBACK_MODEL_ORDER = {
              "llama-3.1-8b-instant"),
     "openrouter": ("openrouter/free", "qwen/qwen3-coder:free", "deepseek/deepseek-r1:free",
                    "google/gemini-2.5-flash:free", "meta-llama/llama-3.3-70b-instruct:free"),
-    "claude": ("default",),
-    "chatgpt": ("default",),
+    "claude": ("claude-sonnet-4-5", "claude-3-7-sonnet-latest"),
+    "openai": ("gpt-4.1", "gpt-4.1-mini", "gpt-4o"),
 }
 
 def fallback_model(cfg, prov, current, tried):
@@ -1193,7 +1199,6 @@ def run_turn(cfg, history, text, images):
 # ---------- commands ----------
 HELP = {
     "/help": "show this list", "/status": "current settings", "/provider": "switch AI provider",
-    "/continue": "sign in with Google, Claude Code, or ChatGPT Codex",
     "/model": "pick a model (/model NAME sets it)", "/theme": "pick a colour theme",
     "/anim": "animations on/off",
     "/websearch": "toggle web search and page reading",
@@ -1321,9 +1326,8 @@ def command(cfg, name, arg, history, pending):
         print("Also: !ls runs a command yourself · @file attaches · Tab completes")
     elif name == "/status":
         p = cfg["provider"]
-        credential = (f"account CLI ({ACCOUNT_CLIS[p]})" if p in ACCOUNT_CLIS else
-                      f"{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}" if keys_for(cfg, p) else "missing")
-        print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nCredential: {credential}\n"
+        key_status = f"{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}" if keys_for(cfg, p) else "missing"
+        print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nKey      : {key_status}\n"
               f"Theme    : {cfg['theme']}\nFolder   : {os.getcwd()}\nMessages : {len(history)}\n"
               f"Auto-run : {cfg['yolo']}\nFallback : {cfg['fallback']}\nWeb search: {cfg['websearch']}\n"
               f"Notifications: {cfg.get('notifications', True)}")
@@ -1347,24 +1351,13 @@ def command(cfg, name, arg, history, pending):
         save_config(cfg)
         print(f"Notifications: {'on' if cfg['notifications'] else 'off'}")
     elif name == "/provider":
-        choice = "google" if arg.lower() in ("continue with google", "google login", "google sign-in") \
-            else arg.lower() if arg.lower() in PROVIDERS else menu(cfg, "Choose provider", PROVIDERS, cfg["provider"])
+        provider_arg = {"gpt": "openai", "chatgpt": "openai"}.get(arg.lower(), arg.lower())
+        choice = provider_arg if provider_arg in PROVIDERS else menu(cfg, "Choose provider", PROVIDERS, cfg["provider"])
         if choice:
             cfg["provider"] = choice
             save_config(cfg)
             say(cfg, "banner", f"provider → {choice}")
             manage_keys(cfg, choice)
-    elif name == "/continue" and arg.lower() in (
-            "with google", "google", "with claude", "claude", "with chatgpt", "chatgpt"):
-        provider = ("google" if "google" in arg.lower() else
-                    "claude" if "claude" in arg.lower() else "chatgpt")
-        cfg["provider"] = provider
-        save_config(cfg)
-        say(cfg, "banner", f"provider → {provider}")
-        if provider == "google":
-            continue_with_google(cfg)
-        else:
-            authorize_account(cfg, provider)
     elif name == "/theme":
         choice = arg if arg in THEMES else menu(cfg, "Choose theme", THEMES, cfg["theme"])
         if choice:
@@ -1480,7 +1473,7 @@ def suggestions(text):
         if m[1] == "/theme":
             values = list(THEMES)
         elif m[1] == "/provider":
-            values = list(PROVIDERS)
+            values = list(PROVIDERS) + ["gpt"]
         return m.start(2), [(v, "") for v in values if v.startswith(m[2])]
     m = re.fullmatch(r"/cd +(.*)", text)
     if m:
@@ -1730,10 +1723,7 @@ def main():
                 text, images = result
             else:
                 text, images = inline_mentions(line, pending), []
-            if cfg["provider"] in ACCOUNT_CLIS and not shutil.which(ACCOUNT_CLIS[cfg["provider"]]):
-                say(cfg, "error", f"{ACCOUNT_CLIS[cfg['provider']]} CLI is not installed. Install it to use {cfg['provider']}.")
-                continue
-            if cfg["provider"] not in ACCOUNT_CLIS and not api_key(cfg, cfg["provider"]):
+            if not api_key(cfg, cfg["provider"]):
                 add_keys(cfg, cfg["provider"])
                 if not api_key(cfg, cfg["provider"]):
                     continue
