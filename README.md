@@ -1,6 +1,6 @@
 # Prple AI
 
-Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, macOS, and Windows PowerShell. It works with Google Gemini, Groq, and OpenRouter to help with coding tasks from your terminal.
+Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, macOS, and Windows PowerShell. It works with Google Gemini, Groq, OpenRouter, Claude Code, and ChatGPT Codex to help with coding tasks from your terminal.
 
 [![GitHub release](https://img.shields.io/github/v/release/prpleio/prpleai?display_name=tag)](https://github.com/prpleio/prpleai/releases)
 [![GitHub license](https://img.shields.io/github/license/prpleio/prpleai)](LICENSE)
@@ -11,12 +11,12 @@ Prple AI is a lightweight Python terminal AI coding agent for Termux, Linux, mac
 
 ## Features
 
-- Interactive terminal coding agent with Google Gemini, Groq, and OpenRouter.
-- Streams AI responses as they arrive, using the active terminal theme and a 3D Prple AI logo.
+- Interactive terminal coding agent with Google Gemini, Groq, OpenRouter, Claude Code, and ChatGPT Codex.
+- Streams API-provider responses using the active terminal theme, with a clean Prple AI logo and animated orbiting sparkle.
 - Can run shell commands and create or update text files, asking for permission before actions.
 - Sends desktop/mobile notifications when tasks finish, errors occur, or an action needs approval; notification support uses available system tools.
 - Attach source files, text files, and images to a request with `/attach PATH` or `@PATH`.
-- Switch providers and models, manage API keys immediately after selecting a provider, and customize terminal themes, including cyberpunk-inspired palettes.
+- Switch providers and models, manage API keys or sign in through the official Claude Code and Codex CLIs, and customize terminal themes.
 - Automatically save conversations with concise purpose-based titles; use `/history` to continue or delete previous chats, and add persistent agent rules.
 - Automatic model/provider fallback, network reconnection retries, and increasing-delay retries when a model is temporarily overloaded; `/yolo` controls file and shell approvals, while `/websearch` independently allows automatic web access.
 
@@ -71,7 +71,7 @@ Launch the agent:
 prpleai
 ```
 
-On first use, enter `/provider`, select a provider, then add its API key in the provider's key menu. Keys are entered through a masked prompt and stored in `~/.prpleai_config.json`. Alternatively, set the provider's environment variable before launching:
+On first use, enter `/provider` and select a provider. Google Gemini, Groq, and OpenRouter use API keys, which can be entered through a masked prompt or supplied through an environment variable:
 
 ```bash
 export GEMINI_API_KEY="your-gemini-api-key"
@@ -82,6 +82,8 @@ export GEMINI_API_KEY="your-gemini-api-key"
 The supported variables are `GEMINI_API_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY`. API keys entered after selecting a provider are masked with asterisks and stored in `~/.prpleai_config.json`; treat the config file and environment variables as secrets. Your prompts and attached files are sent to the provider you choose; with `/fallback` enabled, another configured provider may receive them if the current provider fails.
 
 For Google Gemini, use `/continue with Google` or choose **Continue with Google** in the Google provider's key menu. This opens Google AI Studio so you can sign in and create a Gemini API key; paste that key into Prple AI's masked prompt. Gemini API requests use the API key, not your Google account password or browser session.
+
+Claude and ChatGPT use account authorization through their official command-line tools, not API keys. Install [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview) (`claude`) or [OpenAI Codex](https://developers.openai.com/codex/cli) (`codex`), then choose the provider and its **Sign in** option, or run `/continue with Claude` or `/continue with ChatGPT`. Claude Code opens its sign-in interface; Codex runs `codex login`. Provider account plans and billing may apply. Prple AI does not read or store either CLI's credentials. Requests are handed to the selected CLI as a coding agent, so its permission and sandbox settings govern file and command actions; Prple AI's `/yolo` and tool approvals do not override those settings. Image attachments are not currently supported with these two providers.
 
 If an AI, model-list, or web request loses its network connection or times out, Prple AI displays a waiting animation and retries that same step with increasing delays until it can continue or you press Ctrl+C.
 
@@ -99,8 +101,8 @@ Type `/` or `/help` to display the command list. Commands that accept an optiona
 | --- | --- |
 | `/help` | Show commands |
 | `/status` | Show current settings |
-| `/provider [google\|groq\|openrouter]` | Select a provider, then manage its API keys |
-| `/continue with Google` | Open Google AI Studio to sign in and set up a Gemini API key |
+| `/provider [google\|groq\|openrouter\|claude\|chatgpt]` | Select a provider, then manage keys or account sign-in |
+| `/continue with Google\|Claude\|ChatGPT` | Open the provider's account or API-key setup |
 | `/model [NAME]` | Pick a model or set its name |
 | `/theme [NAME]` | Pick a terminal color theme |
 | `/anim` | Toggle animations |
@@ -127,12 +129,14 @@ Other supported input:
 - Mention a file as `@PATH` to attach it to the request.
 - Press Ctrl+D to quit.
 
-Review shell commands before allowing them. The agent can run commands and modify files; its risky-command checks are not a sandbox.
+Review shell commands before allowing them. API providers use Prple AI's approval controls; Claude Code and Codex use their own permission and sandbox settings. Neither is a substitute for reviewing changes.
 
 ## Supported Providers
 
-| Provider | API key environment variable |
+| Provider | Connection |
 | --- | --- |
-| Google Gemini (`google`) | `GEMINI_API_KEY` |
-| Groq (`groq`) | `GROQ_API_KEY` |
-| OpenRouter (`openrouter`) | `OPENROUTER_API_KEY` |
+| Google Gemini (`google`) | `GEMINI_API_KEY` or masked API key |
+| Groq (`groq`) | `GROQ_API_KEY` or masked API key |
+| OpenRouter (`openrouter`) | `OPENROUTER_API_KEY` or masked API key |
+| Claude (`claude`) | Claude Code CLI (`claude`) account sign-in |
+| ChatGPT (`chatgpt`) | OpenAI Codex CLI (`codex`) account sign-in |
