@@ -1,8 +1,18 @@
+# Python
 __pycache__/
-*.pyc
-build/
-dist/
+*.py[cod]
 *.egg-info/
+dist/
+build/
+
+# Prple AI local user files & backups
+.prpleai_config.json
+.prpleai_config.json.broken
+.prpleai_instructions.txt
+.prpleai_sessions/
 *.bak
-.prpleai_*
-.env
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

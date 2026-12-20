@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prple AI: a terminal AI agent for Termux / Linux / macOS."""
 import base64, codecs, difflib, getpass, json, mimetypes, os, random, re, shlex, shutil, signal
-import subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.request
+import http.client, socket, subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.request
 
 try:
     import readline
@@ -12,14 +12,25 @@ try:
 except ImportError:
     termios = None
 
-__version__ = "1.0.0"
+__version__ = "1.3.0"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".prpleai_config.json")
 INSTRUCTIONS_PATH = os.path.join(HOME, ".prpleai_instructions.txt")
 SESSION_DIR = os.path.join(HOME, ".prpleai_sessions")
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-RETRYABLE = {0, 429, 500, 502, 503, 504}   # 0 = network error
-PROVIDERS = ("google", "groq", "openrouter")
+RETRYABLE = {0, 408, 429, 500, 502, 503, 504, 529}   # 0 = network error
+PROVIDERS = ("google", "groq", "openrouter", "openai", "claude", "cerebras", "nvidia", "github", "mistral")
+OPENAI_COMPAT = {   # providers that speak the OpenAI chat API
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
+    "cerebras": "https://api.cerebras.ai/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+    "github": "https://models.github.ai/inference",
+    "mistral": "https://api.mistral.ai/v1",
+}
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+ANTHROPIC_URL = "https://api.anthropic.com/v1"
 MAX_STEPS, MAX_OUTPUT, MAX_HISTORY = 25, 6000, 400_000
 
 DEFAULT_INSTRUCTIONS = """\
@@ -50,12 +61,22 @@ THEMES = {
 }
 
 DEFAULTS = {
-    "provider": "google", "theme": "purple", "anim": True, 
+    "provider": "google", "theme": "purple", "anim": True,
     "fallback": True, "timeout": 180, "yolo": False,
-    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b", "openrouter": "openrouter/free"},
+    "net_timeout": 90,   # seconds to wait for the network (per read)
+    "retries": 3,        # automatic retries on network errors / overload
+    "ipv4": True,        # prefer IPv4: avoids many mobile-data stalls
+    "models": {"google": "gemini-3.5-flash-lite", "groq": "openai/gpt-oss-120b",
+               "openrouter": "openrouter/free", "openai": "gpt-4.1-mini",
+               "claude": "claude-sonnet-5-5", "cerebras": "gpt-oss-120b",
+               "nvidia": "meta/llama-3.3-70b-instruct", "github": "openai/gpt-4o",
+               "mistral": "mistral-small-latest"},
     "keys": {p: [] for p in PROVIDERS}, "active": {p: 0 for p in PROVIDERS},
 }
-ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+ENV_KEYS = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+            "openai": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY", "cerebras": "CEREBRAS_API_KEY",
+            "nvidia": "NVIDIA_API_KEY", "github": "GITHUB_TOKEN", "mistral": "MISTRAL_API_KEY"}
+EXPERIMENTAL = re.compile(r"preview|experimental|-exp|argon|carbon|hydrogen|helium|neon|customtools", re.I)
 
 # ---------- config and display ----------
 def migrate():
@@ -85,6 +106,8 @@ def load_config():
     for p, v in cfg["keys"].items():   # old format: one key as text
         if isinstance(v, str):
             cfg["keys"][p] = [v] if v else []
+    if cfg["provider"] not in PROVIDERS:   # e.g. a provider that no longer exists
+        cfg["provider"] = DEFAULTS["provider"]
     cfg.pop("plain", None)
     cfg.pop("speak", None)
     return cfg
@@ -109,9 +132,41 @@ def api_key(cfg, prov):
 def key_name(i, key):
     return f"Key {i + 1}  ····{key[-4:]}"
 
+def masked_input(prompt):
+    """Read an API key; every typed or pasted character shows as *."""
+    if not sys.stdin.isatty() or not termios:
+        return getpass.getpass(prompt)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    value = bytearray()
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        while True:
+            char = os.read(fd, 1)
+            if char in (b"\r", b"\n"):
+                sys.stdout.write("\n")
+                return value.decode("utf-8", errors="ignore")
+            if char == b"\x03":
+                raise KeyboardInterrupt
+            if char == b"\x04":
+                raise EOFError
+            if char in (b"\x7f", b"\x08"):
+                if value:
+                    value.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+            elif char and char >= b" ":
+                value.extend(char)
+                sys.stdout.write("*")
+                sys.stdout.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
 def add_keys(cfg, prov):
     while True:
-        key = getpass.getpass(f"Paste {prov} API key (hidden, Enter to finish): ").strip()
+        key = masked_input(f"Paste {prov} API key (masked with *; Enter to finish): ").strip()
         if not key:
             return
         if key in cfg["keys"][prov]:
@@ -151,6 +206,10 @@ def paint(cfg, role, text):
 def say(cfg, role, text):
     print(paint(cfg, role, text))
 
+def note(cfg, text):
+    """Print a status line even while the spinner is running."""
+    print("\r\033[K" + paint(cfg, "tool", text), flush=True)
+
 def clean(text):
     """Strip escape/control codes so remote text cannot hijack the terminal."""
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
@@ -163,12 +222,13 @@ class Spinner:
     def __init__(self, cfg, label):
         self.cfg, self.label = cfg, label
         self.stop, self.thread = threading.Event(), None
+        self.note = ""   # live progress text, e.g. "· 12 chunks"
 
     def spin(self):
         start, i = time.time(), 0
         while not self.stop.is_set():
             frame = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[i % 10]
-            text = f"{frame} {self.label} {time.time() - start:.0f}s"[:width()]
+            text = f"{frame} {self.label} {time.time() - start:.0f}s {self.note}"[:width()]
             print("\r\033[K" + paint(self.cfg, "tool", text), end="", flush=True)
             i += 1
             self.stop.wait(0.1)
@@ -179,6 +239,7 @@ class Spinner:
         else:
             self.thread = threading.Thread(target=self.spin, daemon=True)
             self.thread.start()
+        return self
 
     def __exit__(self, *exc):
         self.stop.set()
@@ -390,25 +451,127 @@ SPECS = [
 ]
 
 # ---------- network ----------
+IPV4 = {"on": False}
+_real_getaddrinfo = socket.getaddrinfo
+
+def _getaddrinfo(*args, **kwargs):
+    """Optionally prefer IPv4 addresses (mobile IPv6 often stalls in Termux)."""
+    found = _real_getaddrinfo(*args, **kwargs)
+    if IPV4["on"]:
+        v4 = [r for r in found if r[0] == socket.AF_INET]
+        return v4 or found
+    return found
+
+socket.getaddrinfo = _getaddrinfo
+
 class ApiError(RuntimeError):
-    def __init__(self, code, msg):
-        super().__init__(f"HTTP {code}: {msg}" if code else f"Network error: {msg}")
+    def __init__(self, code, msg, retry_after=None):
+        self.retry_after = retry_after   # seconds the server asked us to wait (Retry-After header)
+        text = str(msg)
+        if code == 0 and "timed out" in text.lower():
+            text += " (try /netwait 150, /ipv4, or a more stable model)"
+        super().__init__(f"HTTP {code}: {text}" if code else f"Network error: {text}")
         self.code = code
 
-def request(url, headers, payload=None, retries=2, no_retry=()):
-    body = None if payload is None else json.dumps(payload).encode()
-    for attempt in range(retries + 1):
+def quota_error(e):
+    """Out of credit/quota: retrying will not help, another key or provider might."""
+    text = str(e).lower()
+    return any(x in text for x in ("insufficient_quota", "credit balance", "no credits remaining", "balance is too low"))
+
+def why(e):
+    if e.code == 0:
+        return "network timeout" if "timed out" in str(e).lower() else "network error"
+    return f"HTTP {e.code}"
+
+def retry_wait(attempt, e):
+    """Fixed, predictable wait: 2, 4, 8, 15, 15... seconds (no random jitter).
+    If the server sent a Retry-After header, wait at least that long (max 60s)."""
+    wait = min(2 * 2 ** attempt, 15)
+    asked = getattr(e, "retry_after", None)
+    if asked:
+        wait = max(wait, min(int(asked + 0.999), 60))
+    return wait
+
+def with_retries(cfg, fn, no_retry=()):
+    """Run fn(); retry on network errors and overload (503/529/429...).
+    Always makes at least cfg['retries'] retries, and keeps retrying until the
+    /netwait time budget (cfg['net_timeout'] seconds in total) is used up."""
+    retries = max(0, int(cfg.get("retries", 3)))
+    budget = max(0, int(cfg.get("net_timeout", 90)))
+    started = time.monotonic()
+    attempt = 0
+    while True:
         try:
-            req = urllib.request.Request(url, data=body, headers={"User-Agent": "PrpleAI/3.0", **headers})
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                return json.loads(resp.read().decode())
+            return fn()
+        except ApiError as e:
+            if e.code not in RETRYABLE or e.code in no_retry or quota_error(e):
+                raise
+            wait = retry_wait(attempt, e)
+            elapsed = time.monotonic() - started
+            if attempt >= retries and (elapsed + wait > budget or attempt >= 40):
+                raise
+            attempt += 1
+            note(cfg, f"Retry {attempt} after {why(e)} (waiting {wait}s, {min(elapsed, budget):.0f}/{budget}s of /netwait used)")
+            time.sleep(wait)
+
+def http_error(e):
+    try:
+        body = e.read().decode(errors="replace")
+    except (OSError, http.client.HTTPException):
+        body = str(getattr(e, "reason", ""))
+    try:
+        retry_after = float(e.headers.get("Retry-After")) if e.headers else None
+    except (TypeError, ValueError):
+        retry_after = None
+    return ApiError(e.code, clean(body)[:400], retry_after)
+
+def request(cfg, url, headers, payload=None, no_retry=()):
+    """One JSON request (used for model lists). Bounded retries."""
+    body = None if payload is None else json.dumps(payload).encode()
+    def once():
+        req = urllib.request.Request(url, data=body, headers={"User-Agent": "PrpleAI/1.3", **headers})
+        try:
+            with urllib.request.urlopen(req, timeout=cfg["net_timeout"]) as resp:
+                data = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
-            err = ApiError(e.code, clean(e.read().decode(errors="replace"))[:400])
-        except (OSError, ValueError) as e:
-            err = ApiError(0, e)
-        if err.code not in RETRYABLE or err.code in no_retry or attempt == retries:
-            raise err
-        time.sleep(1.5 * 2 ** attempt + random.random())
+            raise http_error(e) from e
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(0, e) from e
+        try:
+            return json.loads(data)
+        except ValueError as e:
+            raise ApiError(502, f"invalid JSON response: {e}") from e
+    return with_retries(cfg, once, no_retry)
+
+def stream_events(cfg, url, headers, payload, tick=None):
+    """Yield the JSON events of a server-sent-events response. Nothing is printed here,
+    so a retry can safely start over without duplicating text on screen."""
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"User-Agent": "PrpleAI/1.3", **headers})
+    count = 0
+    try:
+        with urllib.request.urlopen(req, timeout=cfg["net_timeout"]) as response:
+            for raw in response:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                if not data:
+                    continue
+                try:
+                    event = json.loads(data)
+                except ValueError as e:
+                    raise ApiError(502, f"invalid streaming response: {e}") from e
+                count += 1
+                if tick:
+                    tick(count)
+                yield event
+    except urllib.error.HTTPError as e:
+        raise http_error(e) from e
+    except (OSError, http.client.HTTPException) as e:
+        raise ApiError(0, e) from e
 
 # ---------- providers: one shared history, converted per API ----------
 def to_gemini(history):
@@ -460,57 +623,182 @@ def to_openai(history):
             out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
     return out
 
-def ask_model(cfg, prov, history):
-    model, key = cfg["models"][prov], api_key(cfg, prov)
-    if not key:
-        raise ApiError(401, f"missing {prov} key, run /key")
-    skip = (429,) if len(keys_for(cfg, prov)) > 1 else ()
-    def schema(req, kind, string):
-        return {"type": kind, "properties": {r: {"type": string} for r in req}, "required": req}
-    if prov == "google":
-        data = request(f"https://generativelanguage.googleapis.com/v1beta/models/{model.replace('models/', '')}:generateContent",
-                       {"Content-Type": "application/json", "x-goog-api-key": key},
-                       {"systemInstruction": {"parts": [{"text": instructions()}]}, "contents": to_gemini(history),
-                        "tools": [{"functionDeclarations": [{"name": n, "description": d, "parameters": schema(r, "OBJECT", "STRING")}
-                                                            for n, d, r in SPECS]}]}, no_retry=skip)
-        cand = (data.get("candidates") or [{}])[0]
-        content = cand.get("content") or {}
-        if not content.get("parts"):
-            why = cand.get("finishReason") or data.get("promptFeedback")
-            raise ApiError(422, f"Gemini returned no answer ({why}). Try rephrasing.")
-        calls = [{"id": p["functionCall"].get("id") or f"call_{time.time_ns()}_{i}", "gid": p["functionCall"].get("id"),
-                  "name": p["functionCall"]["name"], "args": p["functionCall"].get("args") or {}}
-                 for i, p in enumerate(content["parts"]) if "functionCall" in p]
-        text = "\n".join(p["text"] for p in content["parts"] if "text" in p and not p.get("thought"))
-        return {"role": "assistant", "content": text.strip(), "tool_calls": calls, "gemini": content}
-    url = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}[prov]
-    data = request(url + "/chat/completions", {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-                   {"model": model, "messages": to_openai(history), "tools": [
-                       {"type": "function", "function": {"name": n, "description": d, "parameters": schema(r, "object", "string")}}
-                       for n, d, r in SPECS]}, no_retry=skip)
-    if not data.get("choices"):
-        raise ApiError(502, f"empty response: {str(data.get('error', data))[:200]}")
-    msg, calls = data["choices"][0]["message"], []
-    for t in msg.get("tool_calls") or []:
+def to_anthropic(history):
+    out = []
+    def add(role, blocks):
+        if out and out[-1]["role"] == role:
+            out[-1]["content"] += blocks
+        else:
+            out.append({"role": role, "content": blocks})
+    fix = lambda i: re.sub(r"[^\w-]", "_", i or "call")
+    for m in history:
+        if m["role"] == "user":
+            blocks = [{"type": "image", "source": {"type": "base64", "media_type": a, "data": b}}
+                      for a, b in m.get("images", [])]
+            blocks.append({"type": "text", "text": m["content"] or "(no text)"})
+            add("user", blocks)
+        elif m["role"] == "assistant":
+            blocks = [{"type": "text", "text": m["content"]}] if m["content"] else []
+            blocks += [{"type": "tool_use", "id": fix(t["id"]), "name": t["name"], "input": t["args"]}
+                       for t in m["tool_calls"]]
+            add("assistant", blocks or [{"type": "text", "text": "(working)"}])
+        else:
+            add("user", [{"type": "tool_result", "tool_use_id": fix(m["tool_call_id"]),
+                          "content": m["content"] or "(no output)"}])
+    return out
+
+def schema(req, kind, string):
+    return {"type": kind, "properties": {r: {"type": string} for r in req}, "required": req}
+
+def ask_google(cfg, key, model, history, tick):
+    url = f"{GEMINI_BASE}/models/{model.replace('models/', '')}:streamGenerateContent?alt=sse"
+    payload = {"systemInstruction": {"parts": [{"text": instructions()}]}, "contents": to_gemini(history),
+               "tools": [{"functionDeclarations": [{"name": n, "description": d, "parameters": schema(r, "OBJECT", "STRING")}
+                                                   for n, d, r in SPECS]}]}
+    parts, reason = [], None
+    for event in stream_events(cfg, url, {"Content-Type": "application/json", "x-goog-api-key": key}, payload, tick):
+        err = event.get("error")
+        if err:
+            code = err.get("code") if isinstance(err, dict) and isinstance(err.get("code"), int) else 502
+            raise ApiError(code, str(err)[:400])
+        cand = (event.get("candidates") or [{}])[0]
+        reason = cand.get("finishReason") or event.get("promptFeedback") or reason
+        for part in (cand.get("content") or {}).get("parts", []):
+            if set(part) == {"text"} and parts and set(parts[-1]) == {"text"}:
+                parts[-1]["text"] += part["text"]   # join streamed text pieces
+            else:
+                parts.append(dict(part))
+    if not parts:
+        raise ApiError(422, f"Gemini returned no answer ({reason}). Try rephrasing.")
+    calls = [{"id": p["functionCall"].get("id") or f"call_{time.time_ns()}_{i}", "gid": p["functionCall"].get("id"),
+              "name": p["functionCall"]["name"], "args": p["functionCall"].get("args") or {}}
+             for i, p in enumerate(parts) if "functionCall" in p]
+    text = "".join(p["text"] for p in parts if "text" in p and not p.get("thought"))
+    return {"role": "assistant", "content": text.strip(), "tool_calls": calls,
+            "gemini": {"role": "model", "parts": parts}}
+
+def ask_openai_compat(cfg, prov, key, model, history, tick):
+    payload = {"model": model, "messages": to_openai(history), "stream": True, "tools": [
+        {"type": "function", "function": {"name": n, "description": d, "parameters": schema(r, "object", "string")}}
+        for n, d, r in SPECS]}
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+    content, calls = [], {}
+    for event in stream_events(cfg, OPENAI_COMPAT[prov] + "/chat/completions", headers, payload, tick):
+        if event.get("error"):
+            raise ApiError(502, str(event["error"])[:400])
+        for choice in event.get("choices") or []:
+            delta = choice.get("delta") or {}
+            chunk = delta.get("content")
+            if isinstance(chunk, str):
+                content.append(chunk)
+            for part in delta.get("tool_calls") or []:
+                item = calls.setdefault(part.get("index", len(calls)), {"id": "", "name": "", "arguments": ""})
+                function = part.get("function") or {}
+                if part.get("id") and not item["id"]:
+                    item["id"] = part["id"]
+                if function.get("name") and not item["name"]:
+                    item["name"] = function["name"]
+                item["arguments"] += function.get("arguments") or ""
+    if not content and not calls:
+        raise ApiError(502, "empty response from provider.")
+    out = []
+    for i, t in enumerate(calls.values()):
         try:
-            args = json.loads(t["function"]["arguments"] or "{}")
+            args = json.loads(t["arguments"] or "{}")
         except ValueError:
             args = {}
-        calls.append({"id": t["id"], "name": t["function"]["name"], "args": args if isinstance(args, dict) else {}})
-    return {"role": "assistant", "content": (msg.get("content") or "").strip(), "tool_calls": calls}
+        out.append({"id": t["id"] or f"call_{time.time_ns()}_{i}", "name": t["name"],
+                    "args": args if isinstance(args, dict) else {}})
+    return {"role": "assistant", "content": "".join(content).strip(), "tool_calls": out}
+
+def ask_claude(cfg, key, model, history, tick):
+    payload = {"model": model, "max_tokens": 8192, "stream": True, "system": instructions(),
+               "messages": to_anthropic(history),
+               "tools": [{"name": n, "description": d, "input_schema": schema(r, "object", "string")}
+                         for n, d, r in SPECS]}
+    headers = {"Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"}
+    text, blocks = [], {}
+    for event in stream_events(cfg, ANTHROPIC_URL + "/messages", headers, payload, tick):
+        kind = event.get("type")
+        if kind == "error":
+            err = event.get("error") or {}
+            code = {"overloaded_error": 529, "rate_limit_error": 429}.get(err.get("type"), 502)
+            raise ApiError(code, str(err)[:400])
+        if kind == "content_block_start":
+            b = event.get("content_block") or {}
+            blocks[event["index"]] = {"type": b.get("type"), "id": b.get("id", ""), "name": b.get("name", ""), "json": ""}
+        elif kind == "content_block_delta":
+            d = event.get("delta") or {}
+            if d.get("type") == "text_delta":
+                text.append(d.get("text", ""))
+            elif d.get("type") == "input_json_delta" and event.get("index") in blocks:
+                blocks[event["index"]]["json"] += d.get("partial_json", "")
+    calls = []
+    for i, b in sorted(blocks.items()):
+        if b["type"] != "tool_use":
+            continue
+        try:
+            args = json.loads(b["json"] or "{}")
+        except ValueError:
+            args = {}
+        calls.append({"id": b["id"] or f"call_{time.time_ns()}_{i}", "name": b["name"],
+                      "args": args if isinstance(args, dict) else {}})
+    answer = "".join(text).strip()
+    if not answer and not calls:
+        raise ApiError(502, "empty response from provider.")
+    return {"role": "assistant", "content": answer, "tool_calls": calls}
+
+MODEL_OVERRIDE = {}   # per-turn stand-in model when the chosen one stays overloaded (never saved)
+
+def active_model(cfg, prov):
+    return MODEL_OVERRIDE.get(prov) or cfg["models"][prov]
+
+def ask_model(cfg, prov, history, spin=None):
+    model, key = active_model(cfg, prov), api_key(cfg, prov)
+    if not key:
+        raise ApiError(401, f"missing {prov} key, run /key")
+    skip = (429,) if len(keys_for(cfg, prov)) > 1 else ()   # with spare keys, switch instead of waiting
+    def tick(n):
+        if spin:
+            spin.note = f"· {n} chunks"
+    def once():
+        if spin:
+            spin.note = ""
+        if prov == "google":
+            return ask_google(cfg, key, model, history, tick)
+        if prov == "claude":
+            return ask_claude(cfg, key, model, history, tick)
+        return ask_openai_compat(cfg, prov, key, model, history, tick)
+    return with_retries(cfg, once, skip)
 
 def fetch_models(cfg):
     prov, key = cfg["provider"], api_key(cfg, cfg["provider"])
+    auth = {"Authorization": f"Bearer {key}"}
     if prov == "google":
-        data = request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", {"x-goog-api-key": key})
+        data = request(cfg, GEMINI_BASE + "/models?pageSize=1000", {"x-goog-api-key": key})
         bad = ("tts", "image", "embedding", "veo", "lyria", "aqa")
         return sorted(m["name"].replace("models/", "") for m in data.get("models", [])
                       if "generateContent" in m.get("supportedGenerationMethods", []) and not any(b in m["name"] for b in bad))
-    if prov == "groq":
-        data = request("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {key}"})
-        return sorted(m["id"] for m in data["data"] if not any(x in m["id"] for x in ("whisper", "guard", "tts")))
-    data = request("https://openrouter.ai/api/v1/models", {})
-    return ["openrouter/free"] + sorted(m["id"] for m in data["data"] if m["id"].endswith(":free"))
+    if prov == "claude":
+        data = request(cfg, ANTHROPIC_URL + "/models?limit=1000", {"x-api-key": key, "anthropic-version": "2023-06-01"})
+        return sorted(m["id"] for m in data.get("data", []))
+    if prov == "github":
+        data = request(cfg, "https://models.github.ai/catalog/models",
+                       {**auth, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+        return sorted(m["id"] for m in (data if isinstance(data, list) else data.get("data", [])))
+    if prov == "openrouter":
+        data = request(cfg, OPENAI_COMPAT[prov] + "/models", {})
+        return ["openrouter/free"] + sorted(m["id"] for m in data["data"] if m["id"].endswith(":free"))
+    data = request(cfg, OPENAI_COMPAT[prov] + "/models", auth)
+    ids = [m["id"] for m in data.get("data", [])]
+    skip = {"groq": ("whisper", "guard", "tts"),
+            "openai": ("tts", "whisper", "embedding", "dall", "image", "audio", "realtime", "transcribe",
+                       "moderation", "search", "instruct", "davinci", "babbage"),
+            "mistral": ("embed", "moderation", "ocr"),
+            "nvidia": ("embed", "rerank", "reward", "guard")}.get(prov, ())
+    if prov == "openai":
+        ids = [i for i in ids if i.startswith(("gpt", "o", "chatgpt"))]
+    return sorted(i for i in ids if not any(x in i.lower() for x in skip))
 
 # ---------- agent loop ----------
 def instructions():
@@ -542,15 +830,16 @@ def repair(history, start):
 
 def key_problem(e):
     """True when another API key could fix the error."""
-    return e.code in (401, 402, 403, 429) or (e.code == 400 and "api key" in str(e).lower())
+    return (e.code in (401, 402, 403, 429) or quota_error(e)
+            or (e.code == 400 and "api key" in str(e).lower()))
 
 def ask_with_backup(cfg, prov, history, tried):
     """Try the next key first, then the next provider. Returns (reply, provider)."""
     while True:
         tried.add((prov, key_index(cfg, prov)))
         try:
-            with Spinner(cfg, f"Thinking ({prov}, Ctrl+C stops)"):
-                return ask_model(cfg, prov, history), prov
+            with Spinner(cfg, f"Thinking ({prov} / {active_model(cfg, prov)}, Ctrl+C stops)") as spin:
+                return ask_model(cfg, prov, history, spin), prov
         except ApiError as e:
             count, now = len(keys_for(cfg, prov)), key_index(cfg, prov)
             spare = next((i % count for i in range(now + 1, now + count)
@@ -558,38 +847,59 @@ def ask_with_backup(cfg, prov, history, tried):
             if key_problem(e) and spare is not None:
                 cfg["active"][prov] = spare
                 save_config(cfg)
-                say(cfg, "tool", f"{prov} key {now + 1} failed ({e.code}). Switching to key {spare + 1}.")
+                say(cfg, "tool", f"{prov} key {now + 1} failed ({why(e)}). Switching to key {spare + 1}.")
+                continue
+            stable = DEFAULTS["models"].get(prov)
+            if (cfg["fallback"] and stable and e.code in RETRYABLE and not quota_error(e)
+                    and active_model(cfg, prov) != stable):
+                say(cfg, "tool", f"{active_model(cfg, prov)} is unavailable ({why(e)}). Using {stable} for this answer.")
+                MODEL_OVERRIDE[prov] = stable
                 continue
             used = {p for p, _ in tried}
             alt = next((p for p in PROVIDERS if p not in used and keys_for(cfg, p)), None)
             if not (cfg["fallback"] and alt and (e.code in RETRYABLE or key_problem(e))):
                 raise
-            say(cfg, "tool", f"{prov} unavailable ({e.code}). Continuing with {alt}.")
+            say(cfg, "tool", f"{prov} unavailable ({why(e)}). Continuing with {alt}.")
             prov = alt
 
 def run_turn(cfg, history, text, images):
-    start, prov = len(history), cfg["provider"]
-    tried = set()
+    prov, tried = cfg["provider"], set()
+    MODEL_OVERRIDE.clear()
     history.append({"role": "user", "content": text, "images": images})
     trim(history)
     start = len(history) - 1
     began = time.time()
+    seen, stuck = {}, 0   # loop guard: the same tool call repeated again and again
     try:
-        for _ in range(MAX_STEPS):
+        for step in range(MAX_STEPS):
+            if step:
+                say(cfg, "dim", f"· step {step + 1}/{MAX_STEPS}")
+            asked = time.time()
             msg, prov = ask_with_backup(cfg, prov, history, tried)
+            if time.time() - asked >= 8:
+                say(cfg, "dim", f"· {prov} answered in {time.time() - asked:.0f}s")
             history.append(msg)
             tried.clear()
             if not msg["tool_calls"]:
-                show_answer(cfg, cfg["models"][prov], msg["content"] or "(empty reply)")
+                show_answer(cfg, active_model(cfg, prov), msg["content"] or "(empty reply)")
                 if time.time() - began > 20:
                     print("\a", end="")
                 return
             if msg["content"]:
                 say(cfg, "dim", clean(msg["content"]))
             for t in msg["tool_calls"]:
-                tool = TOOLS.get(t["name"])
-                result = tool(cfg, t["args"]) if tool else "Error: unknown tool."
+                sig = (t["name"], json.dumps(t["args"], sort_keys=True, default=str))
+                seen[sig] = seen.get(sig, 0) + 1
+                if seen[sig] > 2:
+                    stuck += 1
+                    result = "Skipped: this exact call already ran twice. Try a different approach or explain the problem to the user."
+                else:
+                    tool = TOOLS.get(t["name"])
+                    result = tool(cfg, t["args"]) if tool else "Error: unknown tool."
                 history.append({"role": "tool", "tool_call_id": t["id"], "name": t["name"], "content": result})
+            if stuck >= 2:
+                say(cfg, "tool", "The model keeps repeating the same action, so I stopped. Rephrase, or try another model (/model).")
+                return
         say(cfg, "tool", f"Stopped after {MAX_STEPS} steps. Type 'continue' to go on.")
     except BaseException:
         repair(history, start)
@@ -604,7 +914,8 @@ HELP = {
     "/cd": "browse and change folder", "/retry": "redo last question", "/undo": "forget last exchange",
     "/new": "clear the chat", "/save": "save chat (/save NAME)", "/load": "load a saved chat",
     "/copy": "copy last answer", "/rules": "add, view or remove agent rules", "/yolo": "auto-approve on/off",
-    "/fallback": "auto-switch provider on errors", "/exit": "quit",
+    "/fallback": "auto-switch provider on errors", "/netwait": "network wait + retry time in seconds (/netwait 150)",
+    "/ipv4": "prefer IPv4 on/off (helps on mobile data)", "/exit": "quit",
 }
 
 def collect(cfg, title, action):
@@ -725,7 +1036,8 @@ def command(cfg, name, arg, history, pending):
         p = cfg["provider"]
         print(f"Provider : {p}\nModel    : {cfg['models'][p]}\nKey      : {f'{key_index(cfg, p) + 1} of {len(keys_for(cfg, p))}' if keys_for(cfg, p) else 'missing'}\n"
               f"Theme    : {cfg['theme']}\nFolder   : {os.getcwd()}\nMessages : {len(history)}\n"
-              f"Auto-run : {cfg['yolo']}\nFallback : {cfg['fallback']}")
+              f"Auto-run : {cfg['yolo']}\nFallback : {cfg['fallback']}\n"
+              f"Net wait : {cfg['net_timeout']}s · retries {cfg['retries']} · IPv4 {'on' if cfg['ipv4'] else 'off'}")
     elif name in ("/anim", "/fallback"):
         k = name[1:]
         cfg[k] = not cfg[k]
@@ -743,16 +1055,35 @@ def command(cfg, name, arg, history, pending):
             cfg[key] = choice   # chat history is kept across providers
             save_config(cfg)
             say(cfg, "banner", f"{key} → {choice}")
+            if name == "/provider" and not keys_for(cfg, choice):
+                add_keys(cfg, choice)
     elif name == "/model":
         prov = cfg["provider"]
         if not arg:
-            with Spinner(cfg, "Fetching models"):
-                models = fetch_models(cfg)
+            try:
+                with Spinner(cfg, "Fetching models"):
+                    models = fetch_models(cfg)
+            except ApiError as e:
+                return say(cfg, "error", f"Could not list models: {e}\nSet one yourself with /model NAME")
+            if not models:
+                return print("No models found. Set one yourself with /model NAME")
             arg = menu(cfg, f"Models for {prov}", models, cfg["models"][prov])
         if arg:
             cfg["models"][prov] = arg
             save_config(cfg)
             print(f"Model → {arg}")
+            if EXPERIMENTAL.search(arg):
+                say(cfg, "dim", "Note: preview/experimental models can be slow or time out. Pick a stable one if that happens.")
+    elif name == "/netwait":
+        if arg.isdigit() and 10 <= int(arg) <= 600:
+            cfg["net_timeout"] = int(arg)
+            save_config(cfg)
+        print(f"Network wait: {cfg['net_timeout']}s (change with /netwait 10-600)")
+    elif name == "/ipv4":
+        cfg["ipv4"] = not cfg["ipv4"]
+        IPV4["on"] = cfg["ipv4"]
+        save_config(cfg)
+        print(f"Prefer IPv4: {'on' if cfg['ipv4'] else 'off'}")
     elif name == "/key":
         manage_keys(cfg, arg if arg in PROVIDERS else cfg["provider"])
     elif name == "/attach":
@@ -832,7 +1163,7 @@ def cells(ch):
 
 def suggestions(text):
     """Return (start, [(value, description)]) for the text left of the cursor."""
-    if re.fullmatch(r"/[a-z]*", text):
+    if re.fullmatch(r"/[a-z0-9]*", text):
         key = text[1:]
         hits = [c for c in HELP if c[1:].startswith(key)]
         hits += [c for c in HELP if key in c[1:] and c not in hits]
@@ -1072,6 +1403,7 @@ def main():
     if "--version" in sys.argv:
         return print(f"Prple AI {__version__}")
     cfg = load_config()
+    IPV4["on"] = bool(cfg["ipv4"])
     if "--yolo" in sys.argv:
         cfg["yolo"] = True
         save_config(cfg)
@@ -1100,7 +1432,7 @@ def main():
             if line.startswith("!"):
                 print(clean(execute(cfg, line[1:])))
                 continue
-            if re.fullmatch(r"/[a-z]+", first):   # "/sdcard/x" is not a command
+            if re.fullmatch(r"/[a-z0-9]+", first):   # "/sdcard/x" is not a command
                 result = command(cfg, first, rest.strip(), history, pending)
                 if not result:
                     continue
