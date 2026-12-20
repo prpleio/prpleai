@@ -5,30 +5,31 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "prpleai"
 dynamic = ["version"]
-description = "Lightweight Python terminal AI coding agent for Termux, Linux, macOS, and Windows"
+description = "A zero-dependency terminal AI agent that runs commands and edits files, for Termux, Linux and macOS."
 readme = "README.md"
 requires-python = ">=3.8"
-keywords = ["termux", "cli", "ai-agent", "terminal", "gemini", "groq", "openrouter", "claude", "openai", "cerebras", "nvidia", "github-models", "mistral", "coding-assistant"]
+license = { text = "MIT" }
+authors = [{ name = "prple.io" }]
+keywords = ["ai", "agent", "terminal", "cli", "termux", "llm", "gemini", "claude", "openai"]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
-    "Operating System :: MacOS",
-    "Operating System :: OS Independent",
     "Operating System :: POSIX",
-    "Operating System :: POSIX :: Linux",
-    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Utilities",
 ]
 dependencies = []
 
-[project.urls]
-Homepage = "https://prpleio.github.io/prpleai/"
-Repository = "https://github.com/prpleio/prpleai"
-Issues = "https://github.com/prpleio/prpleai/issues"
-
 [project.scripts]
 prpleai = "prpleai:main"
+
+[project.urls]
+Homepage = "https://github.com/prpleio/prpleai"
+Issues = "https://github.com/prpleio/prpleai/issues"
+Changelog = "https://github.com/prpleio/prpleai/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 py-modules = ["prpleai"]

@@ -4,6 +4,9 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
+.venv/
+venv/
 
 # Prple AI local user files & backups
 .prpleai_config.json
@@ -11,6 +14,8 @@ build/
 .prpleai_instructions.txt
 .prpleai_sessions/
 *.bak
+job.log
+nohup.out
 
 # OS / Editor
 .DS_Store
